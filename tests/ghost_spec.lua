@@ -32,7 +32,7 @@ describe("loom.ghost", function()
     saved_env.OPENCODE_API_KEY = vim.env.OPENCODE_API_KEY
     vim.env.OPENCODE_API_KEY = "test-ghost-key"
     http._transport = nil
-    config.setup(nil)
+    config.setup({ state_file = false })
     ghost.setup()
   end)
 
@@ -46,7 +46,7 @@ describe("loom.ghost", function()
     end
     created_bufs = {}
     vim.env.OPENCODE_API_KEY = saved_env.OPENCODE_API_KEY
-    config.setup(nil)
+    config.setup({ state_file = false })
   end)
 
   describe("_clean_completion", function()
@@ -191,7 +191,7 @@ describe("loom.ghost", function()
 
       -- Verify FIM request used completion_model
       local body = vim.json.decode(captured_stdin)
-      assert_eq(body.model, "glm-5.3-flash")
+      assert_eq(body.model, "deepseek-v4.1-flash")
       assert_match(body.messages[2].content, "<|cursor|>")
 
       assert_eq(ghost.status(), "ready")
@@ -384,7 +384,7 @@ describe("loom.ghost", function()
       local orig_notify = vim.notify
       vim.notify = function() end
       local ok, err = pcall(function()
-        loom.setup({ providers = { opencode_go = { api_key = "k" } } })
+        loom.setup({ state_file = false, providers = { opencode_go = { api_key = "k" } } })
         assert_eq(ghost.is_enabled(), true)
         assert_match(loom.status(), "ghost:idle")
 

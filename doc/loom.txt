@@ -43,8 +43,8 @@ inherit the defaults shown below:
           base_url = "https://opencode.ai/inference/go/openai/v1",
           models_url = "https://opencode.ai/inference/go/v1/models",
           api_key_env = "OPENCODE_API_KEY",
-          model = "kimi-k3",
-          completion_model = "glm-5.3-flash",
+          model = "deepseek-v4.1-flash",
+          completion_model = "deepseek-v4.1-flash",
         },
         openai = {
           adapter = "openai",
@@ -98,6 +98,7 @@ inherit the defaults shown below:
       timeout_ms = 60000,
       auth_file = nil,
       opencode_auth_file = nil,
+      state_file = nil,
       debug = false,
     })
 <
@@ -143,12 +144,19 @@ Authentication & Key Resolution~                                  *loom-auth*
   `Bearer ` prefix) and validated against control characters or internal
   whitespace.
 
+Model Selection Persistence~                                     *loom-state*
+  Model selections changed via |:LoomModels| are saved automatically to
+  `stdpath("data")/loom/state.json` and restored across Neovim restarts.
+  Configure the path with top-level `state_file`, or set `state_file = false`
+  to disable state loading and saving. Explicit `model` or `completion_model`
+  overrides passed to `setup()` take precedence over saved values.
+
 OpenCode Go (default)~
   Authenticate via |:LoomAuth|, an existing OpenCode CLI login, or by
   exporting `OPENCODE_API_KEY`. Default endpoints:
     base_url   = "https://opencode.ai/inference/go/openai/v1"
     models_url = "https://opencode.ai/inference/go/v1/models"
-  Default models: `kimi-k3` (chat/edit) and `glm-5.3-flash` (completion).
+  Default model: `deepseek-v4.1-flash` (for both chat/edit and completion).
   Use |:LoomModels| to list and switch available Go models interactively.
 
 OpenAI~
@@ -188,7 +196,8 @@ Local Ollama~
 :LoomAuth [provider|status|logout|clear] [provider|all]
     Manage locally stored provider API keys in `auth.json` (`0600` perms):
     - `:LoomAuth` prompts to select a provider and enter a key via
-      `inputsecret()`, showing a masked confirmation (`prefix...suffix (N chars)`).
+      `inputsecret()`, showing a masked confirmation
+      (`prefix...suffix (N chars)`).
     - `:LoomAuth <provider>` prompts for and saves a key for `<provider>`
       (hyphens normalize to underscores, e.g. `opencode-go` -> `opencode_go`).
     - `:LoomAuth status` displays each provider's auth status and source
@@ -205,7 +214,9 @@ Local Ollama~
     is highlighted (`LoomActiveModel`) and focused automatically. Supports
     `j`/`k` navigation, `/` or `f` case-insensitive filtering, `c`/`<BS>` to
     clear the filter, `<CR>` to select, and `q`/`<Esc>` to cancel. `[role]`
-    may be `chat` (default), `completion`, or `all`.
+    may be `chat` (default), `completion`, or `all`. Selections persist
+    across restarts in `stdpath("data")/loom/state.json` (configurable via
+    `state_file`, or `state_file = false` to disable; see |loom-state|).
 
                                                                  *:LoomStatus*
 :LoomStatus
@@ -366,7 +377,7 @@ All highlight groups are registered with `default = true` and refreshed on the
 `require("loom").status()` returns a concise single-line summary string safe
 for `'statusline'` or plugins such as `lualine.nvim`, for example:
 
-    loom: opencode_go/kimi-k3 [ghost:idle, key:configured]
+    loom: opencode_go/deepseek-v4.1-flash [ghost:idle, key:configured]
 
 When an inline edit or agent run is active, `edit:streaming`, `edit:review`,
 `agent:running`, or `agent:tool` is appended automatically.

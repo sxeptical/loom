@@ -16,14 +16,14 @@ describe("loom.config", function()
       saved_env[k] = vim.env[k]
       vim.env[k] = nil
     end
-    config.setup(nil)
+    config.setup({ state_file = false })
   end)
 
   after_each(function()
     for _, k in ipairs(env_keys) do
       vim.env[k] = saved_env[k]
     end
-    config.setup(nil)
+    config.setup({ state_file = false })
   end)
 
   describe("defaults", function()
@@ -38,8 +38,8 @@ describe("loom.config", function()
       assert_eq(og.base_url, "https://opencode.ai/inference/go/openai/v1")
       assert_eq(og.models_url, "https://opencode.ai/inference/go/v1/models")
       assert_eq(og.api_key_env, "OPENCODE_API_KEY")
-      assert_eq(og.model, "kimi-k3")
-      assert_eq(og.completion_model, "glm-5.3-flash")
+      assert_eq(og.model, "deepseek-v4.1-flash")
+      assert_eq(og.completion_model, "deepseek-v4.1-flash")
     end)
 
     it("defines openai, anthropic, and gemini providers with expected defaults", function()
@@ -89,6 +89,7 @@ describe("loom.config", function()
   describe("setup", function()
     it("deep-merges user options without clobbering sibling fields or mutating defaults", function()
       local merged = config.setup({
+        state_file = false,
         providers = {
           opencode_go = {
             model = "custom-kimi",
@@ -108,7 +109,7 @@ describe("loom.config", function()
       })
 
       assert_eq(merged.providers.opencode_go.model, "custom-kimi")
-      assert_eq(merged.providers.opencode_go.completion_model, "glm-5.3-flash")
+      assert_eq(merged.providers.opencode_go.completion_model, "deepseek-v4.1-flash")
       assert_eq(merged.providers.opencode_go.base_url, "https://opencode.ai/inference/go/openai/v1")
       assert_eq(merged.providers.openai.model, "gpt-4o")
       assert_eq(merged.providers.ollama.model, "qwen2.5-coder")
@@ -119,7 +120,8 @@ describe("loom.config", function()
       assert_eq(merged.ghost.keymaps.dismiss, "<C-e>")
 
       -- Defaults must remain untouched
-      assert_eq(config.defaults.providers.opencode_go.model, "kimi-k3")
+      assert_eq(config.defaults.providers.opencode_go.model, "deepseek-v4.1-flash")
+      assert_eq(config.defaults.providers.opencode_go.completion_model, "deepseek-v4.1-flash")
       assert_nil(config.defaults.providers.ollama)
       assert_eq(config.defaults.ghost.debounce_ms, 300)
     end)
@@ -128,6 +130,7 @@ describe("loom.config", function()
   describe("get_provider", function()
     it("resolves active provider by default and strips trailing slashes", function()
       config.setup({
+        state_file = false,
         providers = {
           opencode_go = {
             base_url = "https://opencode.ai/inference/go/openai/v1///",
@@ -149,6 +152,7 @@ describe("loom.config", function()
       config.setup({
         auth_file = isolated_auth,
         opencode_auth_file = isolated_oc,
+        state_file = false,
       })
 
       vim.env.OPENCODE_API_KEY = "from-env"
@@ -165,6 +169,7 @@ describe("loom.config", function()
       config.setup({
         auth_file = isolated_auth,
         opencode_auth_file = isolated_oc,
+        state_file = false,
         providers = {
           opencode_go = { api_key = "from-string" },
         },
@@ -176,6 +181,7 @@ describe("loom.config", function()
       config.setup({
         auth_file = isolated_auth,
         opencode_auth_file = isolated_oc,
+        state_file = false,
         providers = {
           opencode_go = {
             api_key = function()
@@ -191,6 +197,7 @@ describe("loom.config", function()
       config.setup({
         auth_file = isolated_auth,
         opencode_auth_file = isolated_oc,
+        state_file = false,
         providers = {
           opencode_go = {
             api_key = function()
@@ -222,7 +229,7 @@ describe("loom.config", function()
       assert_eq(ok, true)
       assert_nil(err)
       assert_eq(config.get_provider().model, "kimi-k4")
-      assert_eq(config.get_provider().completion_model, "glm-5.3-flash")
+      assert_eq(config.get_provider().completion_model, "deepseek-v4.1-flash")
 
       ok, err = config.set_model("glm-fast", "completion")
       assert_eq(ok, true)
@@ -244,7 +251,7 @@ describe("loom.config", function()
       assert_eq(config.get_provider("opencode_go").model, "unified-model")
 
       -- Does not mutate defaults
-      assert_eq(config.defaults.providers.opencode_go.model, "kimi-k3")
+      assert_eq(config.defaults.providers.opencode_go.model, "deepseek-v4.1-flash")
     end)
 
     it("rejects invalid model names and unknown providers", function()
@@ -268,6 +275,7 @@ describe("loom.config", function()
       local http = require("loom.http")
 
       loom.setup({
+        state_file = false,
         providers = {
           opencode_go = { api_key = "test-key" },
         },
@@ -296,7 +304,7 @@ describe("loom.config", function()
       local ok_status, status_str = pcall(loom.status)
       assert_truthy(ok_status)
       assert_match(status_str, "opencode_go")
-      assert_match(status_str, "kimi%-k3")
+      assert_match(status_str, "deepseek%-v4%.1%-flash")
       assert_match(status_str, "configured")
 
       -- Test select_model() end-to-end with mocked http._transport and floating picker

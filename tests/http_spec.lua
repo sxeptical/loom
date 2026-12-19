@@ -2,9 +2,13 @@ local http = require("loom.http")
 local config = require("loom.config")
 
 describe("loom.http", function()
+  before_each(function()
+    config.setup({ state_file = false })
+  end)
+
   after_each(function()
     http._transport = nil
-    config.setup(nil)
+    config.setup({ state_file = false })
   end)
 
   describe("create_sse_parser", function()

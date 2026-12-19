@@ -8,8 +8,8 @@ M.defaults = {
       base_url = "https://opencode.ai/inference/go/openai/v1",
       models_url = "https://opencode.ai/inference/go/v1/models",
       api_key_env = "OPENCODE_API_KEY",
-      model = "kimi-k3",
-      completion_model = "glm-5.3-flash",
+      model = "deepseek-v4.1-flash",
+      completion_model = "deepseek-v4.1-flash",
     },
     openai = {
       adapter = "openai",
@@ -63,16 +63,46 @@ M.defaults = {
   timeout_ms = 60000,
   auth_file = nil,
   opencode_auth_file = nil,
+  state_file = nil,
   debug = false,
 }
 
 local state = vim.deepcopy(M.defaults)
 
---- Configure loom by deep-merging user options onto defaults.
+--- Configure loom by deep-merging user options onto defaults and applying
+--- persisted provider model selections (unless explicitly set in `opts`).
 ---@param opts table|nil
 ---@return table
 function M.setup(opts)
   state = vim.tbl_deep_extend("force", vim.deepcopy(M.defaults), opts or {})
+
+  if state.state_file ~= false then
+    local ok_state, state_mod = pcall(require, "loom.state")
+    if ok_state and type(state_mod) == "table" and type(state_mod.load) == "function" then
+      local ok_load, persisted = pcall(state_mod.load, { path = state.state_file })
+      local persisted_providers = ok_load and type(persisted) == "table" and persisted.providers
+      if type(persisted_providers) == "table" and type(state.providers) == "table" then
+        local user_providers = type(opts) == "table" and type(opts.providers) == "table" and opts.providers or nil
+        for name, saved in pairs(persisted_providers) do
+          local target = state.providers[name]
+          if type(target) == "table" and type(saved) == "table" then
+            local user_provider = user_providers and type(user_providers[name]) == "table" and user_providers[name] or nil
+            if type(saved.model) == "string" and saved.model ~= "" then
+              if not (user_provider and user_provider.model ~= nil) then
+                target.model = saved.model
+              end
+            end
+            if type(saved.completion_model) == "string" and saved.completion_model ~= "" then
+              if not (user_provider and user_provider.completion_model ~= nil) then
+                target.completion_model = saved.completion_model
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
   return state
 end
 
@@ -206,6 +236,13 @@ function M.set_model(model, role, provider_name)
     provider.completion_model = model
   else
     provider.model = model
+  end
+
+  if state.state_file ~= false then
+    local ok_state, state_mod = pcall(require, "loom.state")
+    if ok_state and type(state_mod) == "table" and type(state_mod.set_provider_model) == "function" then
+      pcall(state_mod.set_provider_model, pname, model, role, { path = state.state_file })
+    end
   end
 
   return true

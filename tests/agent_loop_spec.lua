@@ -22,7 +22,7 @@ describe("loom.agent.loop", function()
     http._transport = nil
     diff.clear_all()
     status.clear_all()
-    config.setup(nil)
+    config.setup({ state_file = false })
     loop.reset()
     tmp_dir = vim.fn.tempname()
     vim.fn.mkdir(tmp_dir, "p")
@@ -44,7 +44,7 @@ describe("loom.agent.loop", function()
     end
     tmp_dir = nil
     vim.env.OPENCODE_API_KEY = saved_env.OPENCODE_API_KEY
-    config.setup(nil)
+    config.setup({ state_file = false })
   end)
 
   it("executes a multi-turn mocked SSE tool loop (read_file -> edit_buffer -> final reply) and records history", function()

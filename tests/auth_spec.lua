@@ -39,6 +39,7 @@ describe("loom.auth", function()
     config.setup({
       auth_file = auth_file,
       opencode_auth_file = opencode_auth_file,
+      state_file = false,
     })
   end)
 
@@ -46,7 +47,7 @@ describe("loom.auth", function()
     for _, k in ipairs(env_keys) do
       vim.env[k] = saved_env[k]
     end
-    config.setup(nil)
+    config.setup({ state_file = false })
     if tmp_root and uv.fs_stat(tmp_root) then
       vim.fn.delete(tmp_root, "rf")
     end
@@ -66,7 +67,7 @@ describe("loom.auth", function()
       -- Default opencode path honors XDG_DATA_HOME when config/opts are nil
       local fake_xdg = vim.fs.joinpath(tmp_root, "xdg_data")
       vim.env.XDG_DATA_HOME = fake_xdg
-      config.setup(nil)
+      config.setup({ state_file = false })
       assert_eq(auth.path(), vim.fs.joinpath(vim.fn.stdpath("data"), "loom", "auth.json"))
       assert_eq(auth.opencode_path(), vim.fs.joinpath(fake_xdg, "opencode", "auth.json"))
     end)
@@ -266,6 +267,7 @@ describe("loom.auth", function()
       config.setup({
         auth_file = auth_file,
         opencode_auth_file = opencode_auth_file,
+        state_file = false,
         providers = {
           opencode_go = { api_key = "secret-from-config-string" },
         },
@@ -278,6 +280,7 @@ describe("loom.auth", function()
       config.setup({
         auth_file = auth_file,
         opencode_auth_file = opencode_auth_file,
+        state_file = false,
         providers = {
           opencode_go = {
             api_key = function()
@@ -294,6 +297,7 @@ describe("loom.auth", function()
       config.setup({
         auth_file = auth_file,
         opencode_auth_file = opencode_auth_file,
+        state_file = false,
         providers = {
           opencode_go = {
             api_key = function()
@@ -407,6 +411,7 @@ describe("loom.auth", function()
       config.setup({
         auth_file = auth_file,
         opencode_auth_file = opencode_auth_file,
+        state_file = false,
         providers = {
           opencode_go = { api_key = "\27[200~Bearer " .. cfg_clean .. "\27[201~" },
         },
@@ -418,6 +423,7 @@ describe("loom.auth", function()
       config.setup({
         auth_file = auth_file,
         opencode_auth_file = opencode_auth_file,
+        state_file = false,
         providers = {
           opencode_go = {
             api_key = function()
@@ -487,6 +493,7 @@ describe("loom.auth", function()
       loom.setup({
         auth_file = auth_file,
         opencode_auth_file = opencode_auth_file,
+        state_file = false,
       })
     end)
 
@@ -605,6 +612,7 @@ describe("loom.auth", function()
       loom.setup({
         auth_file = auth_file,
         opencode_auth_file = opencode_auth_file,
+        state_file = false,
         providers = {
           opencode_go = { api_key = cfg_secret },
         },

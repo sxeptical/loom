@@ -30,8 +30,8 @@ describe("loom.inline_edit", function()
     http._transport = nil
     diff.clear_all()
     status.clear_all()
-    config.setup(nil)
-    loom.setup()
+    config.setup({ state_file = false })
+    loom.setup({ state_file = false })
   end)
 
   after_each(function()
@@ -46,7 +46,7 @@ describe("loom.inline_edit", function()
     end
     created_bufs = {}
     vim.env.OPENCODE_API_KEY = saved_env.OPENCODE_API_KEY
-    config.setup(nil)
+    config.setup({ state_file = false })
   end)
 
   describe("_strip_code_fences", function()
@@ -137,7 +137,7 @@ describe("loom.inline_edit", function()
 
       -- Verify LSP diagnostic made it into the request payload
       local body = vim.json.decode(captured_stdin)
-      assert_eq(body.model, "kimi-k3")
+      assert_eq(body.model, "deepseek-v4.1-flash")
       assert_match(body.messages[2].content, "wrong op")
 
       assert_eq(inline_edit.status(buf), "review")

@@ -20,7 +20,7 @@ describe("loom.context", function()
   end
 
   before_each(function()
-    config.setup(nil)
+    config.setup({ state_file = false })
   end)
 
   after_each(function()
@@ -31,7 +31,7 @@ describe("loom.context", function()
       end
     end
     created_bufs = {}
-    config.setup(nil)
+    config.setup({ state_file = false })
   end)
 
   describe("get_cursor_context", function()

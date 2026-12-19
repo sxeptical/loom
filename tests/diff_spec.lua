@@ -17,7 +17,7 @@ describe("loom.diff", function()
   end
 
   before_each(function()
-    config.setup(nil)
+    config.setup({ state_file = false })
     diff.clear_all()
     status.clear_all()
   end)
@@ -31,7 +31,7 @@ describe("loom.diff", function()
       end
     end
     created_bufs = {}
-    config.setup(nil)
+    config.setup({ state_file = false })
   end)
 
   it("streams live buffer updates, renders LoomDiffAdd and virtual LoomDiffDelete extmarks, and keeps edits on accept", function()

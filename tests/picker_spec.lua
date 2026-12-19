@@ -41,6 +41,7 @@ describe("loom.ui.picker", function()
     orig_notify = vim.notify
     http._transport = nil
     config.setup({
+      state_file = false,
       providers = {
         opencode_go = { api_key = "test-picker-key" },
       },
@@ -62,7 +63,7 @@ describe("loom.ui.picker", function()
     if orig_notify then
       vim.notify = orig_notify
     end
-    config.setup(nil)
+    config.setup({ state_file = false })
   end)
 
   it("renders active item with bullet, [active] badge, LoomActiveModel highlight, and aligned non-active items", function()
@@ -426,26 +427,24 @@ describe("loom.ui.picker", function()
 
       mock_models({
         "alpha-1",
-        "glm-5.3-flash",
+        "deepseek-v4.1-flash",
         "kimi-k2",
-        "kimi-k3",
         "kimi-k4",
         "zeta-9",
       })
 
-      -- Default opencode_go models: model = "kimi-k3", completion_model = "glm-5.3-flash"
+      -- Default opencode_go models: model = "deepseek-v4.1-flash", completion_model = "deepseek-v4.1-flash"
       loom.select_model("chat")
       local h = picker.get_active()
       assert_truthy(h, "expected floating picker to be open for chat role")
       track(h)
 
-      -- Initial cursor is on active chat model "kimi-k3" (row 4)
-      assert_eq(vim.api.nvim_win_get_cursor(h.win)[1], 4)
+      -- Initial cursor is on active chat model "deepseek-v4.1-flash" (row 2)
+      assert_eq(vim.api.nvim_win_get_cursor(h.win)[1], 2)
       local lines = vim.api.nvim_buf_get_lines(h.buf, 0, -1, false)
-      assert_eq(lines[2], "  glm-5.3-flash  [completion]")
-      assert_eq(lines[4], "● kimi-k3  [active]")
-      assert_eq((has_hl(get_extmarks_on_row(h.buf, 3), "LoomActiveModel")), true)
-      assert_eq((has_hl(get_extmarks_on_row(h.buf, 1), "LoomActiveModel")), false)
+      assert_eq(lines[2], "● deepseek-v4.1-flash  [active]")
+      assert_eq((has_hl(get_extmarks_on_row(h.buf, 1), "LoomActiveModel")), true)
+      assert_eq((has_hl(get_extmarks_on_row(h.buf, 0), "LoomActiveModel")), false)
 
       -- Filter to "kimi-k4" and select it
       h.filter("kimi-k4")
@@ -453,10 +452,22 @@ describe("loom.ui.picker", function()
       assert_eq(h.select(), true)
 
       assert_eq(config.get_provider().model, "kimi-k4")
-      assert_eq(config.get_provider().completion_model, "glm-5.3-flash")
+      assert_eq(config.get_provider().completion_model, "deepseek-v4.1-flash")
       assert_nil(picker.get_active())
       assert_truthy(#notices >= 1)
       assert_match(notices[#notices].msg, "set chat model to kimi%-k4")
+
+      -- Re-opening chat picker now highlights kimi-k4 as [active] and tags deepseek-v4.1-flash as [completion]
+      loom.select_model("chat")
+      local h2 = picker.get_active()
+      assert_truthy(h2)
+      track(h2)
+      local lines2 = vim.api.nvim_buf_get_lines(h2.buf, 0, -1, false)
+      assert_eq(lines2[2], "  deepseek-v4.1-flash  [completion]")
+      assert_eq(lines2[4], "● kimi-k4  [active]")
+      assert_eq((has_hl(get_extmarks_on_row(h2.buf, 3), "LoomActiveModel")), true)
+      assert_eq((has_hl(get_extmarks_on_row(h2.buf, 1), "LoomActiveModel")), false)
+      h2.close()
     end)
 
     it("opens floating picker for completion role with active completion model highlighted and switches completion model on select", function()
@@ -465,11 +476,14 @@ describe("loom.ui.picker", function()
         table.insert(notices, { msg = msg, level = level })
       end
 
+      -- Keep default completion_model ("deepseek-v4.1-flash") while using a distinct chat model
+      assert_eq(config.set_model("kimi-k4", "chat"), true)
+
       mock_models({
         "alpha-1",
-        "glm-5.3-flash",
+        "deepseek-v4.1-flash",
         "glm-5.4-turbo",
-        "kimi-k3",
+        "kimi-k4",
       })
 
       loom.select_model("completion")
@@ -477,11 +491,11 @@ describe("loom.ui.picker", function()
       assert_truthy(h, "expected floating picker to be open for completion role")
       track(h)
 
-      -- Initial cursor is on active completion model "glm-5.3-flash" (row 2 after list_models sort)
+      -- Initial cursor is on active completion model "deepseek-v4.1-flash" (row 2 after list_models sort)
       assert_eq(vim.api.nvim_win_get_cursor(h.win)[1], 2)
       local lines = vim.api.nvim_buf_get_lines(h.buf, 0, -1, false)
-      assert_eq(lines[2], "● glm-5.3-flash  [active]")
-      assert_eq(lines[4], "  kimi-k3  [chat]")
+      assert_eq(lines[2], "● deepseek-v4.1-flash  [active]")
+      assert_eq(lines[4], "  kimi-k4  [chat]")
       assert_eq((has_hl(get_extmarks_on_row(h.buf, 1), "LoomActiveModel")), true)
       assert_eq((has_hl(get_extmarks_on_row(h.buf, 3), "LoomActiveModel")), false)
 
@@ -490,7 +504,7 @@ describe("loom.ui.picker", function()
       assert_eq(h.select(), true)
 
       assert_eq(config.get_provider().completion_model, "glm-5.4-turbo")
-      assert_eq(config.get_provider().model, "kimi-k3")
+      assert_eq(config.get_provider().model, "kimi-k4")
       assert_match(notices[#notices].msg, "set completion model to glm%-5%.4%-turbo")
     end)
 
@@ -499,6 +513,25 @@ describe("loom.ui.picker", function()
       vim.notify = function(msg, level)
         table.insert(notices, { msg = msg, level = level })
       end
+
+      -- When chat and completion share the default model, role='all' shows [active]
+      mock_models({
+        "deepseek-v4.1-flash",
+        "unified-pro",
+      })
+      loom.select_model("all")
+      local h_same = picker.get_active()
+      assert_truthy(h_same)
+      track(h_same)
+      local same_lines = vim.api.nvim_buf_get_lines(h_same.buf, 0, -1, false)
+      assert_eq(same_lines[1], "● deepseek-v4.1-flash  [active]")
+      assert_eq(same_lines[2], "  unified-pro")
+      assert_eq((has_hl(get_extmarks_on_row(h_same.buf, 0), "LoomActiveModel")), true)
+      h_same.close()
+
+      -- When chat and completion differ, role='all' highlights both with [chat] and [completion]
+      assert_eq(config.set_model("kimi-k3", "chat"), true)
+      assert_eq(config.set_model("glm-5.3-flash", "completion"), true)
 
       mock_models({
         "glm-5.3-flash",

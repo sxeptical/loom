@@ -23,8 +23,8 @@ describe("loom.agent.ui", function()
     http._transport = nil
     diff.clear_all()
     status.clear_all()
-    config.setup(nil)
-    loom.setup()
+    config.setup({ state_file = false })
+    loom.setup({ state_file = false })
     ui.reset()
     ui.close()
   end)
@@ -36,7 +36,7 @@ describe("loom.agent.ui", function()
     status.clear_all()
     http._transport = nil
     vim.env.OPENCODE_API_KEY = saved_env.OPENCODE_API_KEY
-    config.setup(nil)
+    config.setup({ state_file = false })
   end)
 
   it("opens, closes, and toggles the 2-pane sidebar while preserving focus and history", function()

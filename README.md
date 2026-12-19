@@ -6,7 +6,7 @@ Zero-dependency, pure-Lua AI coding assistant for Neovim (`>= 0.10`), bringing t
 2. **Live Streaming Prompt-to-Edit** — Select lines (or stay on the current line), describe a change in a cursor-anchored floating prompt, and watch the edit stream live into your buffer with inline diff review (`ga` accept, `gr` reject, `gf` refine).
 3. **Interactive Multi-File Agent Mode** — A right-hand chat sidebar (`loom://chat` + `loom://input`) backed by an iterative tool-calling loop that reads unsaved buffers, searches your workspace, inspects live Neovim diagnostics, stages inline diffs across files, and runs shell commands with explicit confirmation.
 
-Preconfigured out of the box for **OpenCode Go** (`kimi-k3` + `glm-5.3-flash`), with first-class adapters for **OpenAI**, **Anthropic**, **Gemini**, and local **Ollama**.
+Preconfigured out of the box for **OpenCode Go** (`deepseek-v4.1-flash`), with first-class adapters for **OpenAI**, **Anthropic**, **Gemini**, and local **Ollama**.
 
 ---
 
@@ -20,7 +20,7 @@ Preconfigured out of the box for **OpenCode Go** (`kimi-k3` + `glm-5.3-flash`), 
 
 ## Quickstart with OpenCode Go
 
-`loom` defaults to **OpenCode Go** (`https://opencode.ai/inference/go/openai/v1`), using `kimi-k3` for edits/agent chat and `glm-5.3-flash` for low-latency inline ghost completions.
+`loom` defaults to **OpenCode Go** (`https://opencode.ai/inference/go/openai/v1`), using `deepseek-v4.1-flash` for edits, agent chat, and low-latency inline ghost completions.
 
 1. Authenticate with OpenCode Go using any of:
    - **Inside Neovim**: run `:LoomAuth` (saves your key locally to `stdpath("data")/loom/auth.json` with `0600` permissions).
@@ -40,7 +40,7 @@ nvim -u scripts/minimal_init.lua README.md
 
 3. Inside Neovim:
    - Run `:LoomStatus` to verify the active provider, models, and API key status.
-   - Run `:LoomModels` (or `:LoomModels completion` / `:LoomModels all`) to fetch live models from `https://opencode.ai/inference/go/v1/models` and switch on the fly in an interactive floating model picker (highlighting the active model with `LoomActiveModel`, with `j`/`k` navigation and `/` filtering).
+   - Run `:LoomModels` (or `:LoomModels completion` / `:LoomModels all`) to fetch live models from `https://opencode.ai/inference/go/v1/models` and switch on the fly in an interactive floating model picker (highlighting the active model with `LoomActiveModel`, with `j`/`k` navigation and `/` filtering). Selections are automatically persisted across Neovim restarts in `stdpath("data")/loom/state.json`.
    - Start typing in Insert mode to receive ghost-text suggestions (`<Tab>` to accept, `<M-Right>` next word, `<M-Down>` next line, `<C-e>` dismiss).
    - Visually select lines and press `<leader>ae` (or run `:LoomEdit`) to stream an inline edit, then press `ga` to accept, `gr` to reject, or `gf` to refine.
    - Press `<leader>ac` (or run `:LoomChat`) to open the multi-file agent sidebar.
@@ -110,6 +110,13 @@ Manage local credentials directly from Neovim without putting secrets in your do
 - `:LoomAuth logout [provider]` — remove the stored key for `[provider]` (defaults to the active provider), falling back to `env` or `opencode_cli` if present.
 - `:LoomAuth clear [provider|all]` — remove a provider's stored key, or `all` to clear every entry in `auth.json`.
 
+### Model Selection Persistence
+
+Model selections made via `:LoomModels` (or `require("loom.config").set_model()`) are automatically persisted across Neovim restarts to `stdpath("data")/loom/state.json`:
+
+- Override the file path with top-level `state_file = "/path/to/state.json"`, or set `state_file = false` to disable loading and saving persisted state.
+- Any `providers.<name>.model` or `providers.<name>.completion_model` explicitly set in `require("loom").setup(opts)` takes precedence over the persisted value for that field.
+
 ### OpenCode Go (default)
 
 ```lua
@@ -121,8 +128,8 @@ require("loom").setup({
       base_url = "https://opencode.ai/inference/go/openai/v1",
       models_url = "https://opencode.ai/inference/go/v1/models",
       api_key_env = "OPENCODE_API_KEY",
-      model = "kimi-k3",
-      completion_model = "glm-5.3-flash",
+      model = "deepseek-v4.1-flash",
+      completion_model = "deepseek-v4.1-flash",
     },
   },
 })
@@ -209,8 +216,8 @@ require("loom").setup({
       base_url = "https://opencode.ai/inference/go/openai/v1",
       models_url = "https://opencode.ai/inference/go/v1/models",
       api_key_env = "OPENCODE_API_KEY",
-      model = "kimi-k3",
-      completion_model = "glm-5.3-flash",
+      model = "deepseek-v4.1-flash",
+      completion_model = "deepseek-v4.1-flash",
     },
     openai = {
       adapter = "openai",
@@ -264,6 +271,7 @@ require("loom").setup({
   timeout_ms = 60000,
   auth_file = nil,          -- defaults to stdpath("data")/loom/auth.json
   opencode_auth_file = nil, -- defaults to $XDG_DATA_HOME/opencode/auth.json
+  state_file = nil,         -- defaults to stdpath("data")/loom/state.json (false to disable)
   debug = false,
 })
 ```
@@ -275,7 +283,7 @@ require("loom").setup({
 | Command | Arguments | Description |
 | --- | --- | --- |
 | `:LoomAuth` | `[provider\|status\|logout\|clear] [provider\|all]` | Manage locally stored API keys (`0600` `auth.json`), check auth status (`status`), or remove keys (`logout`/`clear`). |
-| `:LoomModels` | `[chat\|completion\|all]` | Fetch available models from the active provider and open the floating model picker with active-model highlighting, `j`/`k` navigation, and `/` filtering (defaults to `chat`). |
+| `:LoomModels` | `[chat\|completion\|all]` | Fetch available models from the active provider, open the floating model picker (`j`/`k` navigation, `/` filtering), and persist selections across restarts to `stdpath("data")/loom/state.json` (defaults to `chat`). |
 | `:LoomStatus` | — | Display active provider, adapter, models, base URL, API key status & source, and subsystem states. |
 | `:LoomToggleGhost` | — | Toggle inline ghost-text autocomplete on or off. |
 | `:LoomComplete` | — | Manually trigger inline ghost-text completion at the cursor. |
@@ -388,7 +396,7 @@ All highlight groups are defined with `default = true` and re-applied on `ColorS
 
 ## Statusline & `lualine.nvim` Integration
 
-`require("loom").status()` returns a concise single-line string safe for statuslines (e.g. `loom: opencode_go/kimi-k3 [ghost:idle, key:configured]`, appending `edit:streaming`/`edit:review` and `agent:running`/`agent:tool` while active).
+`require("loom").status()` returns a concise single-line string safe for statuslines (e.g. `loom: opencode_go/deepseek-v4.1-flash [ghost:idle, key:configured]`, appending `edit:streaming`/`edit:review` and `agent:running`/`agent:tool` while active).
 
 ### `lualine.nvim`
 

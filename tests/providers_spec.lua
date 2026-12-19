@@ -28,6 +28,7 @@ describe("loom.providers", function()
     config.setup({
       auth_file = isolated_auth_file,
       opencode_auth_file = isolated_opencode_file,
+      state_file = false,
     })
   end)
 
@@ -36,7 +37,7 @@ describe("loom.providers", function()
       vim.env[k] = saved_env[k]
     end
     http._transport = nil
-    config.setup(nil)
+    config.setup({ state_file = false })
   end)
 
   describe("openai adapter (and OpenCode Go)", function()
@@ -685,6 +686,7 @@ describe("loom.providers", function()
       -- Local provider (e.g., Ollama on 127.0.0.1) works with no API key
       config.setup({
         provider = "local_ollama",
+        state_file = false,
         providers = {
           local_ollama = {
             adapter = "openai",
@@ -763,7 +765,7 @@ describe("loom.providers", function()
 
       assert_nil(err_res)
       local req_body = vim.json.decode(captured_stdin)
-      assert_eq(req_body.model, "glm-5.3-flash")
+      assert_eq(req_body.model, "deepseek-v4.1-flash")
       assert_eq(tokens, { "return ", "42" })
       assert_eq(done_res.content, "return 42")
       assert_eq(done_res.finish_reason, "stop")
@@ -834,6 +836,7 @@ describe("loom.providers", function()
         provider = "anthropic",
         auth_file = isolated_auth_file,
         opencode_auth_file = isolated_opencode_file,
+        state_file = false,
       })
       http._transport = {
         request_json = function(opts)
@@ -878,6 +881,7 @@ describe("loom.providers", function()
       config.setup({
         auth_file = isolated_auth_file,
         opencode_auth_file = isolated_opencode_file,
+        state_file = false,
         providers = {
           opencode_go = {
             api_key = "cfg-key",
@@ -1048,6 +1052,7 @@ describe("loom.providers", function()
         provider = "custom_oc",
         auth_file = isolated_auth_file,
         opencode_auth_file = isolated_opencode_file,
+        state_file = false,
         providers = {
           custom_oc = {
             adapter = "openai",
@@ -1070,6 +1075,7 @@ describe("loom.providers", function()
         provider = "opencode_go",
         auth_file = isolated_auth_file,
         opencode_auth_file = isolated_opencode_file,
+        state_file = false,
         providers = {
           opencode_go = {
             api_key = "og-override-key",
@@ -1094,6 +1100,7 @@ describe("loom.providers", function()
         provider = "opencode_go",
         auth_file = isolated_auth_file,
         opencode_auth_file = isolated_opencode_file,
+        state_file = false,
         providers = {
           opencode_go = {
             api_key = "og-override-key",
@@ -1119,6 +1126,7 @@ describe("loom.providers", function()
       config.setup({
         auth_file = isolated_auth_file,
         opencode_auth_file = isolated_opencode_file,
+        state_file = false,
         providers = {
           local_ollama = {
             adapter = "openai",
