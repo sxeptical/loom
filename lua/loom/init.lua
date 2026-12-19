@@ -84,6 +84,9 @@ function M.status()
   if agent_state == "running" or agent_state == "tool" then
     parts[#parts + 1] = "agent:" .. tostring(agent_state)
   end
+  if config.is_auto_approve() then
+    parts[#parts + 1] = "auto:on"
+  end
   parts[#parts + 1] = "key:" .. key_state
 
   return string.format(
@@ -134,6 +137,7 @@ function M.show_status()
     string.format("  ghost:            %s", tostring(get_ghost_status())),
     string.format("  inline_edit:      %s", tostring(get_edit_status())),
     string.format("  agent:            %s", tostring(get_agent_status())),
+    string.format("  auto_approve:     %s", config.is_auto_approve() and "on" or "off"),
   }
   local summary = table.concat(lines, "\n")
   vim.notify(summary, vim.log.levels.INFO)
@@ -438,6 +442,47 @@ function M._register_commands()
     require("loom.agent.ui").stop()
   end, {
     desc = "Stop the active loom agent generation",
+    force = true,
+  })
+
+  vim.api.nvim_create_user_command("LoomAuto", function(cmd_opts)
+    local arg = vim.trim(cmd_opts.args or ""):lower()
+    if arg == "" or arg == "toggle" then
+      local enabled = config.set_auto_approve(not config.is_auto_approve())
+      vim.notify(
+        enabled and "loom: auto mode ON (commands & edits auto-approved)" or "loom: auto mode OFF",
+        vim.log.levels.INFO
+      )
+      return
+    end
+    if arg == "on" then
+      config.set_auto_approve(true)
+      vim.notify("loom: auto mode ON (commands & edits auto-approved)", vim.log.levels.INFO)
+      return
+    end
+    if arg == "off" then
+      config.set_auto_approve(false)
+      vim.notify("loom: auto mode OFF", vim.log.levels.INFO)
+      return
+    end
+    if arg == "status" then
+      local enabled = config.is_auto_approve()
+      vim.notify(
+        enabled and "loom: auto mode is ON (commands & edits auto-approved)" or "loom: auto mode is OFF",
+        vim.log.levels.INFO
+      )
+      return
+    end
+    vim.notify("loom: invalid :LoomAuto argument (expected on|off|toggle|status)", vim.log.levels.WARN)
+  end, {
+    nargs = "?",
+    complete = function(arg_lead)
+      local lead = arg_lead or ""
+      return vim.tbl_filter(function(item)
+        return vim.startswith(item, lead)
+      end, { "on", "off", "toggle", "status" })
+    end,
+    desc = "Toggle or inspect agent auto-approve mode (:LoomAuto [on|off|toggle|status])",
     force = true,
   })
 end

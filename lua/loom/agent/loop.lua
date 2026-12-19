@@ -130,7 +130,7 @@ local function cancel_handle(handle)
 end
 
 --- Create a stateful multi-turn interactive agent session.
----@param opts table|nil { cwd?, max_turns?, model?, provider?, confirm_fn?, temperature?, max_tokens?, tools?, system_prompt?, get_context?, session_id? }
+---@param opts table|nil { cwd?, max_turns?, model?, provider?, confirm_fn?, auto_approve?, temperature?, max_tokens?, tools?, system_prompt?, get_context?, session_id? }
 ---@return table session
 function M.create_session(opts)
   opts = opts or {}
@@ -271,6 +271,9 @@ function M.create_session(opts)
             cwd = cwd,
             confirm_fn = opts.confirm_fn,
           }
+          if type(opts.auto_approve) == "boolean" then
+            tool_opts.auto_approve = opts.auto_approve
+          end
           local ui = package.loaded["loom.agent.ui"]
           if type(ui) == "table" and type(ui.get_origin_win) == "function" then
             local origin_win = ui.get_origin_win()

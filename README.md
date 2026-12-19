@@ -264,6 +264,7 @@ require("loom").setup({
   },
   agent = {
     width = 50,
+    auto_approve = false,
     keymaps = {
       toggle = "<leader>ac",
     },
@@ -294,6 +295,7 @@ require("loom").setup({
 | `:LoomChat` | `[prompt]` | Toggle the agent chat sidebar, or send `[prompt]` directly. |
 | `:LoomChatReset` | — | Reset the agent chat session and clear the transcript. |
 | `:LoomChatStop` | — | Stop the active agent generation. |
+| `:LoomAuto` | `[on\|off\|toggle\|status]` | Toggle or inspect agent auto-approve mode (defaults to `toggle`). When enabled, `run_command` skips confirmation and `edit_buffer` applies edits live (undoable via `u`). |
 
 ---
 
@@ -357,6 +359,7 @@ Opens centered with the active model highlighted (`● <model>  [active]` via `L
 | `q` | `n` | `loom://input` | Close sidebar | — |
 | `q` | `n` | `loom://chat` | Close sidebar | — |
 | `R` | `n` | `loom://chat` | Reset agent session and clear transcript | — |
+| `A` | `n` | `loom://chat` | Toggle agent auto-approve mode | — |
 | `<C-c>` | `n` | `loom://chat` | Stop active agent generation | — |
 
 ---
@@ -371,8 +374,8 @@ All file and command tools enforce workspace containment relative to the active 
 | `list_files` | `dir` (default `.`), `max_depth` (default `10`) | Lists workspace files recursively, skipping `.git`, `node_modules`, and `.DS_Store` (capped at 200 entries by default). |
 | `grep` | `pattern` (required), `path` (default `.`) | Searches workspace files via `rg` (with pure-Lua fallback) and returns `relpath:lnum:line` matches (capped at 100 matches). |
 | `get_diagnostics` | `path` (optional) | Reads live Neovim diagnostics for a specific file buffer or across all loaded normal buffers. |
-| `edit_buffer` | `path`, `start_line`, `end_line`, `new_content` | Stages a live inline diff on a file buffer in Neovim for review (`ga` accept / `gr` reject). Set `end_line = start_line - 1` for pure insertion or `new_content = ""` for deletion. |
-| `run_command` | `command` (required), `cwd` (optional) | Runs a shell command via `sh -c` after explicit user confirmation (`vim.fn.confirm`), with a 30s timeout and 8 KiB output cap. |
+| `edit_buffer` | `path`, `start_line`, `end_line`, `new_content` | Stages a live inline diff on a file buffer in Neovim for review (`ga` accept / `gr` reject), or applies it live immediately when Auto Mode (`:LoomAuto` / `agent.auto_approve`) is enabled (still undoable via `u`). Set `end_line = start_line - 1` for pure insertion or `new_content = ""` for deletion. |
+| `run_command` | `command` (required), `cwd` (optional) | Runs a shell command via `sh -c` after explicit user confirmation (`vim.fn.confirm`), or immediately without prompting when Auto Mode (`:LoomAuto` / `agent.auto_approve`) is enabled, with a 30s timeout and 8 KiB output cap. |
 
 ---
 
@@ -396,7 +399,7 @@ All highlight groups are defined with `default = true` and re-applied on `ColorS
 
 ## Statusline & `lualine.nvim` Integration
 
-`require("loom").status()` returns a concise single-line string safe for statuslines (e.g. `loom: opencode_go/deepseek-v4.1-flash [ghost:idle, key:configured]`, appending `edit:streaming`/`edit:review` and `agent:running`/`agent:tool` while active).
+`require("loom").status()` returns a concise single-line string safe for statuslines (e.g. `loom: opencode_go/deepseek-v4.1-flash [ghost:idle, key:configured]`, appending `edit:streaming`/`edit:review`, `agent:running`/`agent:tool`, and `auto:on` while active).
 
 ### `lualine.nvim`
 

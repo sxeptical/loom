@@ -91,6 +91,7 @@ inherit the defaults shown below:
       },
       agent = {
         width = 50,
+        auto_approve = false,
         keymaps = {
           toggle = "<leader>ac",
         },
@@ -262,6 +263,12 @@ Local Ollama~
 :LoomChatStop
     Cancel the active agent generation or running tool execution.
 
+                                                                   *:LoomAuto*
+:LoomAuto [on|off|toggle|status]
+    Toggle or inspect agent auto-approve mode (defaults to `toggle`). When
+    enabled, `run_command` executes without `vim.fn.confirm` and
+    `edit_buffer` immediately applies staged edits (still undoable via `u`).
+
 ==============================================================================
 5. KEYMAPS                                                      *loom-keymaps*
 
@@ -318,6 +325,7 @@ Agent Chat Sidebar~
     `q`               n      loom://input   Close sidebar
     `q`               n      loom://chat    Close sidebar
     `R`               n      loom://chat    Reset session and transcript
+    `A`               n      loom://chat    Toggle auto-approve mode
     `<C-c>`           n      loom://chat    Stop generation
 
 ==============================================================================
@@ -344,14 +352,17 @@ The multi-file agent exposes six workspace-scoped Neovim tools:
 
   `edit_buffer`      Parameters: `path`, `start_line`, `end_line`,
                      `new_content`. Stages a live inline diff on a file buffer
-                     in Neovim for review (`ga` accept / `gr` reject). Set
-                     `end_line` to `start_line - 1` for pure insertion or
-                     `new_content = ""` for deletion.
+                     in Neovim for review (`ga` accept / `gr` reject), or
+                     applies it immediately when |:LoomAuto|
+                     (`agent.auto_approve`) is enabled (still undoable via
+                     `u`). Set `end_line` to `start_line - 1` for pure
+                     insertion or `new_content = ""` for deletion.
 
   `run_command`      Parameters: `command` (required), `cwd` (optional).
-                     Executes a shell command via `sh -c` only after explicit
-                     user confirmation (`vim.fn.confirm`), with a 30s timeout
-                     and 8192-byte output cap.
+                     Executes a shell command via `sh -c` after explicit user
+                     confirmation (`vim.fn.confirm`), or immediately without
+                     prompting when |:LoomAuto| (`agent.auto_approve`) is
+                     enabled, with a 30s timeout and 8192-byte output cap.
 
 ==============================================================================
 7. HIGHLIGHT GROUPS                                          *loom-highlights*
@@ -380,7 +391,8 @@ for `'statusline'` or plugins such as `lualine.nvim`, for example:
     loom: opencode_go/deepseek-v4.1-flash [ghost:idle, key:configured]
 
 When an inline edit or agent run is active, `edit:streaming`, `edit:review`,
-`agent:running`, or `agent:tool` is appended automatically.
+`agent:running`, or `agent:tool` is appended automatically. When auto-approve
+mode (|:LoomAuto|) is enabled, `auto:on` is included as well.
 
 Example `lualine.nvim` component:
 >lua

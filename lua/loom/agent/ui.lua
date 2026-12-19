@@ -96,6 +96,10 @@ local function attach_chat_keymaps(buf)
   vim.keymap.set("n", "<C-c>", function()
     M.stop()
   end, vim.tbl_extend("force", kopts, { desc = "Loom chat: stop generation" }))
+
+  vim.keymap.set("n", "A", function()
+    M.toggle_auto_approve()
+  end, vim.tbl_extend("force", kopts, { desc = "Loom chat: toggle auto-approve mode" }))
 end
 
 local function attach_input_keymaps(buf)
@@ -628,6 +632,17 @@ function M.send(prompt)
   })
 
   return ok
+end
+
+--- Toggle agent auto-approve mode and append a status note to the chat transcript.
+---@return boolean enabled
+function M.toggle_auto_approve()
+  local enabled = config.set_auto_approve(not config.is_auto_approve())
+  if is_valid_buf(state.chat_buf) then
+    local note = enabled and "_Auto mode: ON (commands & edits auto-approved)_" or "_Auto mode: OFF_"
+    append_chat_block({ note }, true)
+  end
+  return enabled
 end
 
 --- Stop the active agent run and append a `_Stopped._` note to the transcript.

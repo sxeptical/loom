@@ -193,4 +193,166 @@ describe("loom.agent.ui", function()
     require("loom.agent.tools").execute = orig_exec
     assert_truthy(ok, tostring(err))
   end)
+
+  it("toggles auto-approve mode in the chat UI and applies mid-session toggles immediately in agent/loop.lua", function()
+    local tmp_dir = vim.fn.tempname()
+    vim.fn.mkdir(tmp_dir, "p")
+    local file_path = tmp_dir .. "/mid_session.lua"
+    vim.fn.writefile({ "local v = 1", "return v" }, file_path)
+
+    local orig_confirm = vim.fn.confirm
+    local confirm_calls = 0
+    vim.fn.confirm = function()
+      confirm_calls = confirm_calls + 1
+      return 2
+    end
+
+    local ok, err = pcall(function()
+      -- UI toggle appends transcript notes and updates loom.status()
+      ui.open()
+      assert_eq(config.is_auto_approve(), false)
+      assert_eq(ui.toggle_auto_approve(), true)
+      assert_match(read_transcript(), "_Auto mode: ON %(commands & edits auto%-approved%)_")
+      assert_match(loom.status(), "auto:on")
+      assert_eq(ui.toggle_auto_approve(), false)
+      assert_match(read_transcript(), "_Auto mode: OFF_")
+      assert_eq(loom.status():find("auto:on", 1, true), nil)
+
+      -- Create a single agent/loop session and toggle config.set_auto_approve mid-session
+      local session = loop.create_session({ cwd = tmp_dir })
+      local turn = 0
+      http._transport = {
+        stream_request = function(opts)
+          turn = turn + 1
+          if turn == 1 then
+            -- First prompt: auto_approve is OFF -> edit_buffer should stage diff for review
+            opts.on_sse({
+              data = vim.json.encode({
+                choices = {
+                  {
+                    delta = {
+                      tool_calls = {
+                        {
+                          index = 0,
+                          id = "mid_tc_1",
+                          ["function"] = {
+                            name = "edit_buffer",
+                            arguments = vim.json.encode({
+                              path = "mid_session.lua",
+                              start_line = 1,
+                              end_line = 1,
+                              new_content = "local v = 2",
+                            }),
+                          },
+                        },
+                      },
+                    },
+                    finish_reason = "tool_calls",
+                  },
+                },
+              }),
+            })
+          elseif turn == 2 then
+            opts.on_sse({ data = '{"choices":[{"delta":{"content":"staged"},"finish_reason":"stop"}]}' })
+          elseif turn == 3 then
+            -- Second prompt on SAME session after toggling auto_approve ON -> auto-accepts edit & skips confirm
+            opts.on_sse({
+              data = vim.json.encode({
+                choices = {
+                  {
+                    delta = {
+                      tool_calls = {
+                        {
+                          index = 0,
+                          id = "mid_tc_2",
+                          ["function"] = {
+                            name = "edit_buffer",
+                            arguments = vim.json.encode({
+                              path = "mid_session.lua",
+                              start_line = 1,
+                              end_line = 1,
+                              new_content = "local v = 3",
+                            }),
+                          },
+                        },
+                        {
+                          index = 1,
+                          id = "mid_tc_3",
+                          ["function"] = {
+                            name = "run_command",
+                            arguments = vim.json.encode({ command = "printf 'mid_ok'" }),
+                          },
+                        },
+                      },
+                    },
+                    finish_reason = "tool_calls",
+                  },
+                },
+              }),
+            })
+          else
+            opts.on_sse({ data = '{"choices":[{"delta":{"content":"auto_done"},"finish_reason":"stop"}]}' })
+          end
+          opts.on_sse({ data = "[DONE]" })
+          opts.on_done({ status = 200 })
+          return { cancel = function() end, is_cancelled = function() return false end }
+        end,
+      }
+
+      -- Run 1 with auto_approve = false
+      local run1_done = false
+      local tool_results = {}
+      session.send("First edit", {
+        on_tool_end = function(tc, res)
+          tool_results[tc.id] = res
+        end,
+        on_done = function()
+          run1_done = true
+        end,
+      })
+      assert_eq(wait_until(function()
+        return run1_done
+      end, 3000, 10), true)
+
+      local buf = vim.fn.bufnr(file_path)
+      assert_truthy(buf > 0)
+      assert_eq(diff.has_session(buf), true)
+      assert_match(tool_results.mid_tc_1, "Staged live edit")
+      assert_eq(diff.accept(buf), true)
+
+      -- Toggle auto_approve ON mid-session without recreating session
+      config.set_auto_approve(true)
+
+      -- Run 2 on the same session
+      local run2_done = false
+      session.send("Second edit and run", {
+        on_tool_end = function(tc, res)
+          tool_results[tc.id] = res
+        end,
+        on_done = function()
+          run2_done = true
+        end,
+      })
+      assert_eq(wait_until(function()
+        return run2_done
+      end, 3000, 10), true)
+
+      assert_eq(diff.has_session(buf), false)
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "local v = 3", "return v" })
+      assert_match(tool_results.mid_tc_2, "auto%-approved")
+      assert_match(tool_results.mid_tc_3, "Exit code: 0")
+      assert_match(tool_results.mid_tc_3, "mid_ok")
+      assert_eq(confirm_calls, 0)
+    end)
+
+    vim.fn.confirm = orig_confirm
+    local buf = vim.fn.bufnr(file_path)
+    if buf > 0 and vim.api.nvim_buf_is_valid(buf) then
+      pcall(vim.api.nvim_buf_delete, buf, { force = true })
+    end
+    if vim.fn.isdirectory(tmp_dir) == 1 then
+      vim.fn.delete(tmp_dir, "rf")
+    end
+    assert_truthy(ok, tostring(err))
+  end)
 end)

@@ -1,3 +1,4 @@
+local config = require("loom.config")
 local context = require("loom.context")
 local diff = require("loom.diff")
 
@@ -812,6 +813,13 @@ local function handle_get_diagnostics(args, opts, finish)
   return finish(table.concat(sections, "\n\n"), false)
 end
 
+local function resolve_auto_approve(opts)
+  if type(opts) == "table" and type(opts.auto_approve) == "boolean" then
+    return opts.auto_approve
+  end
+  return config.is_auto_approve()
+end
+
 local function handle_edit_buffer(args, opts, finish)
   if type(args.path) ~= "string" or args.path == "" then
     return finish("Missing required parameter: path", true)
@@ -905,6 +913,18 @@ local function handle_edit_buffer(args, opts, finish)
   })
   diff.update_lines(bufnr, new_lines)
   diff.finish_streaming(bufnr)
+
+  if resolve_auto_approve(opts) then
+    diff.accept(bufnr)
+    local msg = string.format(
+      "Applied live edit on %s (L%d-L%d, %d new lines; auto-approved).",
+      resolved.rel,
+      start_line,
+      end_line,
+      #new_lines
+    )
+    return finish(msg, false)
+  end
 
   local msg = string.format(
     "Staged live edit on %s (L%d-L%d, %d new lines). Awaiting user review (ga accept / gr reject).",
@@ -1011,6 +1031,8 @@ local function handle_run_command(args, opts, finish, handle)
     if not decided and type(ret) == "boolean" then
       on_decision(ret)
     end
+  elseif resolve_auto_approve(opts) then
+    on_decision(true)
   else
     vim.schedule(function()
       if decided or handle._cancelled then
@@ -1075,7 +1097,7 @@ end
 --- Execute a tool call asynchronously.
 --- Always invokes `callback(result_str, is_error)` via `vim.schedule` and never throws.
 ---@param tool_call table { id?, name, arguments (table|string) }
----@param opts table|function|nil { cwd?, allow_outside_cwd?, confirm_fn?, cmd_timeout_ms?, grep_timeout_ms?, max_read_lines?, max_list_entries?, max_grep_matches?, max_cmd_output_bytes? }
+---@param opts table|function|nil { cwd?, allow_outside_cwd?, confirm_fn?, auto_approve?, cmd_timeout_ms?, grep_timeout_ms?, max_read_lines?, max_list_entries?, max_grep_matches?, max_cmd_output_bytes? }
 ---@param callback fun(result: string, is_error: boolean)|nil
 ---@return table handle { cancel: fun() }
 function M.execute(tool_call, opts, callback)

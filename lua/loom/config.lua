@@ -56,6 +56,7 @@ M.defaults = {
   },
   agent = {
     width = 50,
+    auto_approve = false,
     keymaps = {
       toggle = "<leader>ac",
     },
@@ -246,6 +247,23 @@ function M.set_model(model, role, provider_name)
   end
 
   return true
+end
+
+--- Enable or disable agent auto-approve mode (skips command confirmation and auto-accepts buffer edits).
+---@param enabled boolean
+---@return boolean
+function M.set_auto_approve(enabled)
+  if type(state.agent) ~= "table" then
+    state.agent = {}
+  end
+  state.agent.auto_approve = not not enabled
+  return state.agent.auto_approve
+end
+
+--- Return whether agent auto-approve mode is currently enabled.
+---@return boolean
+function M.is_auto_approve()
+  return type(state.agent) == "table" and state.agent.auto_approve == true
 end
 
 return M

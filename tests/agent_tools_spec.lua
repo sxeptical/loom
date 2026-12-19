@@ -1,3 +1,4 @@
+local config = require("loom.config")
 local tools = require("loom.agent.tools")
 local diff = require("loom.diff")
 local status = require("loom.ui.status")
@@ -33,6 +34,7 @@ describe("loom.agent.tools", function()
   end
 
   before_each(function()
+    config.setup({ state_file = false })
     diff.clear_all()
     status.clear_all()
     tmp_dir = vim.fn.tempname()
@@ -40,6 +42,7 @@ describe("loom.agent.tools", function()
   end)
 
   after_each(function()
+    config.setup({ state_file = false })
     diff.clear_all()
     status.clear_all()
     for _, buf in ipairs(created_bufs) do
@@ -240,6 +243,69 @@ describe("loom.agent.tools", function()
         "return a + b",
       })
     end)
+
+    it("auto-accepts staged edits when auto_approve is enabled via config or opts", function()
+      local path = write_disk("auto_edit.lua", { "local x = 1", "return x" })
+
+      -- Via config.set_auto_approve(true)
+      config.set_auto_approve(true)
+      local out1, err1 = exec_sync({
+        name = "edit_buffer",
+        arguments = {
+          path = "auto_edit.lua",
+          start_line = 1,
+          end_line = 1,
+          new_content = "local x = 42",
+        },
+      }, { cwd = tmp_dir })
+
+      assert_eq(err1, false)
+      assert_match(out1, "auto%-approved")
+      local buf = vim.fn.bufnr(path)
+      table.insert(created_bufs, buf)
+      assert_truthy(buf > 0)
+      assert_eq(diff.has_session(buf), false)
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), {
+        "local x = 42",
+        "return x",
+      })
+
+      -- Explicit opts.auto_approve = false overrides config.is_auto_approve() == true
+      local out_stage, err_stage = exec_sync({
+        name = "edit_buffer",
+        arguments = {
+          path = "auto_edit.lua",
+          start_line = 1,
+          end_line = 1,
+          new_content = "local x = 77",
+        },
+      }, { cwd = tmp_dir, auto_approve = false })
+
+      assert_eq(err_stage, false)
+      assert_match(out_stage, "Staged live edit")
+      assert_eq(diff.has_session(buf), true)
+      assert_eq(diff.reject(buf), true)
+
+      -- Via explicit opts.auto_approve = true while config is false
+      config.set_auto_approve(false)
+      local out2, err2 = exec_sync({
+        name = "edit_buffer",
+        arguments = {
+          path = "auto_edit.lua",
+          start_line = 2,
+          end_line = 2,
+          new_content = "return x + 1",
+        },
+      }, { cwd = tmp_dir, auto_approve = true })
+
+      assert_eq(err2, false)
+      assert_match(out2, "auto%-approved")
+      assert_eq(diff.has_session(buf), false)
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), {
+        "local x = 42",
+        "return x + 1",
+      })
+    end)
   end)
 
   describe("run_command", function()
@@ -273,6 +339,63 @@ describe("loom.agent.tools", function()
       assert_eq(approved_err, false)
       assert_match(approved_out, "Exit code: 0")
       assert_match(approved_out, "hello_loom")
+    end)
+
+    it("skips vim.fn.confirm when auto_approve is enabled, while still honoring explicit opts.confirm_fn", function()
+      local orig_confirm = vim.fn.confirm
+      local confirm_calls = 0
+      vim.fn.confirm = function()
+        confirm_calls = confirm_calls + 1
+        return 2
+      end
+
+      local ok, err = pcall(function()
+        -- 1. Enabled via config.set_auto_approve(true)
+        config.set_auto_approve(true)
+        local out1, err1 = exec_sync({
+          name = "run_command",
+          arguments = { command = "printf 'auto_cfg_ok'" },
+        }, { cwd = tmp_dir })
+        assert_eq(err1, false)
+        assert_match(out1, "Exit code: 0")
+        assert_match(out1, "auto_cfg_ok")
+        assert_eq(confirm_calls, 0)
+
+        -- 2. Enabled via opts.auto_approve = true (with config false)
+        config.set_auto_approve(false)
+        local out2, err2 = exec_sync({
+          name = "run_command",
+          arguments = { command = "printf 'auto_opt_ok'" },
+        }, { cwd = tmp_dir, auto_approve = true })
+        assert_eq(err2, false)
+        assert_match(out2, "Exit code: 0")
+        assert_match(out2, "auto_opt_ok")
+        assert_eq(confirm_calls, 0)
+
+        -- 3. Explicit opts.confirm_fn still overrides auto_approve = true
+        config.set_auto_approve(true)
+        local sentinel = tmp_dir .. "/confirm_override_blocked"
+        local custom_calls = 0
+        local out3, err3 = exec_sync({
+          name = "run_command",
+          arguments = { command = "touch " .. sentinel },
+        }, {
+          cwd = tmp_dir,
+          auto_approve = true,
+          confirm_fn = function(_cmd, _cwd, decide)
+            custom_calls = custom_calls + 1
+            decide(false)
+          end,
+        })
+        assert_eq(err3, false)
+        assert_eq(out3, "Command rejected by user.")
+        assert_eq(custom_calls, 1)
+        assert_eq(confirm_calls, 0)
+        assert_eq(vim.fn.filereadable(sentinel), 0)
+      end)
+
+      vim.fn.confirm = orig_confirm
+      assert_truthy(ok, tostring(err))
     end)
   end)
 end)
