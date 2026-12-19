@@ -51,6 +51,14 @@ local function get_edit_status()
   return "idle"
 end
 
+local function get_agent_status()
+  local agent_loop = load_optional("loom.agent.loop")
+  if agent_loop and type(agent_loop.status) == "function" then
+    return agent_loop.status()
+  end
+  return "idle"
+end
+
 --- Return a concise single-line statusline string (safe to call from statusline/lualine).
 ---@return string
 function M.status()
@@ -61,6 +69,7 @@ function M.status()
 
   local ghost_state = get_ghost_status()
   local edit_state = get_edit_status()
+  local agent_state = get_agent_status()
   local key_state = provider.api_key and "configured" or "no-key"
 
   local parts = {
@@ -68,6 +77,9 @@ function M.status()
   }
   if edit_state == "streaming" or edit_state == "review" then
     parts[#parts + 1] = "edit:" .. tostring(edit_state)
+  end
+  if agent_state == "running" or agent_state == "tool" then
+    parts[#parts + 1] = "agent:" .. tostring(agent_state)
   end
   parts[#parts + 1] = "key:" .. key_state
 
@@ -107,6 +119,7 @@ function M.show_status()
     string.format("  api_key:          %s", key_status),
     string.format("  ghost:            %s", tostring(get_ghost_status())),
     string.format("  inline_edit:      %s", tostring(get_edit_status())),
+    string.format("  agent:            %s", tostring(get_agent_status())),
   }
   local summary = table.concat(lines, "\n")
   vim.notify(summary, vim.log.levels.INFO)
@@ -236,6 +249,34 @@ function M._register_commands()
     desc = "Refine the active inline edit with a follow-up prompt",
     force = true,
   })
+
+  vim.api.nvim_create_user_command("LoomChat", function(cmd_opts)
+    local agent_ui = require("loom.agent.ui")
+    local prompt = vim.trim(cmd_opts.args or "")
+    if prompt ~= "" then
+      agent_ui.send(prompt)
+    else
+      agent_ui.toggle()
+    end
+  end, {
+    nargs = "*",
+    desc = "Toggle loom.nvim agent chat sidebar or send a prompt",
+    force = true,
+  })
+
+  vim.api.nvim_create_user_command("LoomChatReset", function()
+    require("loom.agent.ui").reset()
+  end, {
+    desc = "Reset the loom.nvim agent chat session and transcript",
+    force = true,
+  })
+
+  vim.api.nvim_create_user_command("LoomChatStop", function()
+    require("loom.agent.ui").stop()
+  end, {
+    desc = "Stop the active loom.nvim agent generation",
+    force = true,
+  })
 end
 
 --- Initialize loom.nvim with optional user configuration overrides.
@@ -254,6 +295,11 @@ function M.setup(opts)
   local inline_edit = load_optional("loom.inline_edit")
   if inline_edit and type(inline_edit.setup) == "function" then
     inline_edit.setup()
+  end
+
+  local agent_ui = load_optional("loom.agent.ui")
+  if agent_ui and type(agent_ui.setup) == "function" then
+    agent_ui.setup()
   end
 
   M._setup_done = true
