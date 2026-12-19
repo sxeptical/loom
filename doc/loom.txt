@@ -1,0 +1,336 @@
+*loom.txt*  Zero-dependency AI coding assistant for Neovim (>= 0.10)
+
+==============================================================================
+CONTENTS                                                       *loom-contents*
+
+    1. Introduction ....................................... |loom-intro|
+    2. Setup & Configuration .............................. |loom-setup|
+    3. Providers ...................................... |loom-providers|
+    4. Commands ........................................ |loom-commands|
+    5. Keymaps .......................................... |loom-keymaps|
+    6. Agent Tools .................................. |loom-agent-tools|
+    7. Highlight Groups .............................. |loom-highlights|
+    8. Statusline Integration ........................ |loom-statusline|
+
+==============================================================================
+1. INTRODUCTION                                                   *loom-intro*
+
+loom.nvim is a pure-Lua, zero-dependency AI coding assistant for Neovim
+>= 0.10 (requiring only `curl` in `PATH`, with optional `rg` for faster agent
+grep).
+
+It provides three integrated workflows:
+  1. Inline Ghost Text: debounced fill-in-the-middle completions displayed as
+     virtual text at the cursor, accepted in full, by word, or by line.
+  2. Live Streaming Prompt-to-Edit: cursor-anchored floating prompt that
+     streams edits directly into the buffer with inline diff review (`ga` to
+     accept, `gr` to reject, `gf` to refine).
+  3. Interactive Multi-File Agent Mode: a right-hand chat sidebar
+     (`loom://chat` and `loom://input`) running an iterative tool-calling loop
+     over workspace files, unsaved Neovim buffers, live diagnostics, inline
+     diffs, and user-confirmed shell commands.
+
+==============================================================================
+2. SETUP & CONFIGURATION                                          *loom-setup*
+
+Call `require("loom").setup(opts)` during initialization. Any omitted keys
+inherit the defaults shown below:
+>lua
+    require("loom").setup({
+      provider = "opencode_go",
+      providers = {
+        opencode_go = {
+          adapter = "openai",
+          base_url = "https://opencode.ai/inference/go/openai/v1",
+          models_url = "https://opencode.ai/inference/go/v1/models",
+          api_key_env = "OPENCODE_API_KEY",
+          model = "kimi-k3",
+          completion_model = "glm-5.3-flash",
+        },
+        openai = {
+          adapter = "openai",
+          base_url = "https://api.openai.com/v1",
+          api_key_env = "OPENAI_API_KEY",
+          model = "gpt-4o",
+          completion_model = "gpt-4o-mini",
+        },
+        anthropic = {
+          adapter = "anthropic",
+          base_url = "https://api.anthropic.com/v1",
+          api_key_env = "ANTHROPIC_API_KEY",
+          model = "claude-sonnet-4-20250514",
+          completion_model = "claude-haiku-4-5-20251001",
+        },
+        gemini = {
+          adapter = "gemini",
+          base_url = "https://generativelanguage.googleapis.com/v1beta",
+          api_key_env = "GEMINI_API_KEY",
+          model = "gemini-2.5-pro",
+          completion_model = "gemini-2.5-flash",
+        },
+      },
+      ghost = {
+        enabled = true,
+        debounce_ms = 300,
+        max_prefix_lines = 120,
+        max_suffix_lines = 40,
+        keymaps = {
+          accept = "<Tab>",
+          accept_word = "<M-Right>",
+          accept_line = "<M-Down>",
+          dismiss = "<C-e>",
+          trigger = "<M-\\>",
+        },
+      },
+      inline_edit = {
+        keymaps = {
+          prompt = "<leader>ae",
+          accept = "ga",
+          reject = "gr",
+          refine = "gf",
+        },
+      },
+      agent = {
+        width = 50,
+        keymaps = {
+          toggle = "<leader>ac",
+        },
+      },
+      timeout_ms = 60000,
+      debug = false,
+    })
+<
+
+To test loom.nvim without modifying your personal configuration, launch Neovim
+with the bundled standalone init script:
+>sh
+    export OPENCODE_API_KEY="your-key"
+    nvim -u scripts/minimal_init.lua
+<
+
+==============================================================================
+3. PROVIDERS                                                  *loom-providers*
+
+Supported adapters: `"openai"`, `"anthropic"`, and `"gemini"`.
+
+Each provider entry accepts:
+  - `adapter`: Protocol adapter (`"openai"`, `"anthropic"`, `"gemini"`).
+  - `base_url`: API base URL (trailing slashes are stripped automatically).
+  - `models_url`: Optional override URL for |:LoomModels|.
+  - `api_key`: Optional literal key string or `function()` returning a key.
+  - `api_key_env`: Environment variable read when `api_key` is not set.
+  - `model`: Primary model for inline edits and agent chat.
+  - `completion_model`: Fast model for inline ghost-text completions.
+  - `timeout_ms`: Optional per-provider request timeout override.
+
+OpenCode Go (default)~
+  Set `OPENCODE_API_KEY` in your environment. Default endpoints:
+    base_url   = "https://opencode.ai/inference/go/openai/v1"
+    models_url = "https://opencode.ai/inference/go/v1/models"
+  Default models: `kimi-k3` (chat/edit) and `glm-5.3-flash` (completion).
+  Use |:LoomModels| to list and switch available Go models interactively.
+
+OpenAI~
+  Set `provider = "openai"` and export `OPENAI_API_KEY`.
+  Defaults: `gpt-4o` (chat/edit), `gpt-4o-mini` (completion).
+
+Anthropic~
+  Set `provider = "anthropic"` and export `ANTHROPIC_API_KEY`.
+  Defaults: `claude-sonnet-4-20250514` (chat/edit),
+  `claude-haiku-4-5-20251001` (completion).
+
+Gemini~
+  Set `provider = "gemini"` and export `GEMINI_API_KEY`.
+  Defaults: `gemini-2.5-pro` (chat/edit), `gemini-2.5-flash` (completion).
+
+Local Ollama~
+  Localhost URLs (`localhost`, `127.0.0.1`, `0.0.0.0`, `[::1]`, `*.local`) do
+  not require an API key:
+>lua
+    require("loom").setup({
+      provider = "ollama",
+      providers = {
+        ollama = {
+          adapter = "openai",
+          base_url = "http://localhost:11434/v1",
+          model = "qwen2.5-coder:14b",
+          completion_model = "qwen2.5-coder:3b",
+        },
+      },
+    })
+<
+
+==============================================================================
+4. COMMANDS                                                    *loom-commands*
+
+                                                                 *:LoomModels*
+:LoomModels [role]
+    Fetch available models from the active provider and open `vim.ui.select`
+    to switch models live. `[role]` may be `chat` (default), `completion`, or
+    `all`.
+
+                                                                 *:LoomStatus*
+:LoomStatus
+    Display detailed provider, adapter, model, completion model, base URL, API
+    key status, and ghost/inline_edit/agent states via `vim.notify`.
+
+                                                            *:LoomToggleGhost*
+:LoomToggleGhost
+    Toggle inline ghost-text autocomplete on or off.
+
+                                                               *:LoomComplete*
+:LoomComplete
+    Manually trigger an inline ghost-text completion at the current cursor
+    position.
+
+                                                                   *:LoomEdit*
+:[range]LoomEdit [prompt]
+    Run inline prompt-to-edit over `[range]` (or the current line). If
+    `[prompt]` is omitted, opens the cursor-anchored floating prompt window.
+
+                                                                 *:LoomAccept*
+:LoomAccept
+    Accept the active inline edit diff in the current buffer.
+
+                                                                 *:LoomReject*
+:LoomReject
+    Reject the active inline edit diff and restore the original buffer lines.
+
+                                                                 *:LoomRefine*
+:LoomRefine
+    Open a follow-up prompt to refine the active inline edit.
+
+                                                                   *:LoomChat*
+:LoomChat [prompt]
+    Toggle the interactive agent chat sidebar. When `[prompt]` is supplied,
+    opens the sidebar (if closed) and sends `[prompt]` immediately.
+
+                                                              *:LoomChatReset*
+:LoomChatReset
+    Reset the active agent conversation history and clear the chat transcript.
+
+                                                               *:LoomChatStop*
+:LoomChatStop
+    Cancel the active agent generation or running tool execution.
+
+==============================================================================
+5. KEYMAPS                                                      *loom-keymaps*
+
+Ghost Text (Insert Mode)~
+  `<Tab>`, `<M-Right>`, `<M-Down>`, and `<C-e>` fall through to native Neovim
+  behavior when no ghost suggestion is active.
+
+    Key          Mode  Action                        Option
+    --------------------------------------------------------------------------
+    `<Tab>`      i     Accept full ghost suggestion  ghost.keymaps.accept
+    `<M-Right>`  i     Accept next word              ghost.keymaps.accept_word
+    `<M-Down>`   i     Accept next line              ghost.keymaps.accept_line
+    `<C-e>`      i     Dismiss / cancel stream       ghost.keymaps.dismiss
+    `<M-\>`      i     Manually trigger completion   ghost.keymaps.trigger
+
+Inline Edit & Diff Review~
+  Diff review mappings are attached buffer-locally during streaming/review and
+  prior buffer-local mappings are restored when the session finishes.
+
+    Key          Mode   Scope            Action
+    --------------------------------------------------------------------------
+    `<leader>ae` n, x   Global           Open inline edit prompt
+    `ga`         n      Buffer (review)  Accept inline edit diff
+    `gr`         n      Buffer (review)  Reject diff & restore original lines
+    `gf`         n      Buffer (review)  Refine edit with follow-up prompt
+
+Floating Prompt Window~
+    Key               Mode   Action
+    --------------------------------------------------------------------------
+    `<CR>`            n, i   Submit prompt
+    `<S-CR>` / `<C-j>` i     Insert newline
+    `<Esc>` / `q`     n      Cancel prompt
+    `<C-c>`           n, i   Cancel prompt
+    `<Up>` / `<Down>` n      Cycle prompt history
+    `<C-p>` / `<C-n>` i      Cycle prompt history
+
+Agent Chat Sidebar~
+    Key               Mode   Scope          Action
+    --------------------------------------------------------------------------
+    `<leader>ac`      n      Global         Toggle agent chat sidebar
+    `<CR>`            n, i   loom://input   Send prompt
+    `<S-CR>` / `<C-j>` i     loom://input   Insert newline
+    `<C-c>`           n, i   loom://input   Stop generation
+    `q`               n      loom://input   Close sidebar
+    `q`               n      loom://chat    Close sidebar
+    `R`               n      loom://chat    Reset session and transcript
+    `<C-c>`           n      loom://chat    Stop generation
+
+==============================================================================
+6. AGENT TOOLS                                              *loom-agent-tools*
+
+The multi-file agent exposes six workspace-scoped Neovim tools:
+
+  `read_file`        Parameters: `path` (required), `start_line`, `end_line`.
+                     Reads loaded/unsaved Neovim buffers first, then disk;
+                     returns 1-indexed numbered lines (cap: 300 lines).
+
+  `list_files`       Parameters: `dir` (default `"."`), `max_depth` (10).
+                     Recursively lists workspace files while skipping `.git`,
+                     `node_modules`, and `.DS_Store` (cap: 200 entries).
+
+  `grep`             Parameters: `pattern` (required), `path` (default `"."`).
+                     Searches workspace files using `rg` when available (or a
+                     pure-Lua fallback), returning `relpath:lnum:line` matches
+                     (cap: 100 matches).
+
+  `get_diagnostics`  Parameters: `path` (optional).
+                     Returns live Neovim diagnostics for a specific buffer or
+                     across all loaded normal buffers.
+
+  `edit_buffer`      Parameters: `path`, `start_line`, `end_line`,
+                     `new_content`. Stages a live inline diff on a file buffer
+                     in Neovim for review (`ga` accept / `gr` reject). Set
+                     `end_line` to `start_line - 1` for pure insertion or
+                     `new_content = ""` for deletion.
+
+  `run_command`      Parameters: `command` (required), `cwd` (optional).
+                     Executes a shell command via `sh -c` only after explicit
+                     user confirmation (`vim.fn.confirm`), with a 30s timeout
+                     and 8192-byte output cap.
+
+==============================================================================
+7. HIGHLIGHT GROUPS                                          *loom-highlights*
+
+All highlight groups are registered with `default = true` and refreshed on the
+`ColorScheme` event:
+
+    Group               Default Link   Usage
+    --------------------------------------------------------------------------
+    `LoomGhost`         Comment        Inline ghost-text completion preview
+    `LoomDiffAdd`       DiffAdd        Added/modified lines in diff review
+    `LoomDiffDelete`    DiffDelete     Deleted original lines (virtual lines)
+    `LoomStatus`        StatusLine     Inline streaming/review status text
+    `LoomPromptBorder`  FloatBorder    Floating prompt window border
+    `LoomPromptTitle`   Title          Floating prompt window title
+
+==============================================================================
+8. STATUSLINE INTEGRATION                                    *loom-statusline*
+
+`require("loom").status()` returns a concise single-line summary string safe
+for `'statusline'` or plugins such as `lualine.nvim`, for example:
+
+    loom: opencode_go/kimi-k3 [ghost:idle, key:configured]
+
+When an inline edit or agent run is active, `edit:streaming`, `edit:review`,
+`agent:running`, or `agent:tool` is appended automatically.
+
+Example `lualine.nvim` component:
+>lua
+    {
+      function()
+        return require("loom").status()
+      end,
+      cond = function()
+        return package.loaded["loom"] ~= nil
+      end,
+    }
+<
+
+==============================================================================
+vim:tw=78:ts=8:ft=help:norl:
