@@ -20,6 +20,117 @@ local function trim_non_empty(val)
   return trimmed
 end
 
+local function strip_matching_quotes(val)
+  local s = val
+  while #s >= 2 do
+    local first = s:sub(1, 1)
+    local last = s:sub(-1, -1)
+    if (first == '"' and last == '"') or (first == "'" and last == "'") then
+      s = vim.trim(s:sub(2, -2))
+    else
+      break
+    end
+  end
+  return s
+end
+
+--- Sanitize and validate an API key string.
+--- Strips bracketed-paste / ANSI CSI escapes, invisible Unicode chars (BOM,
+--- ZWSP, ZWNJ, ZWJ, WJ, NBSP), surrounding whitespace/matching quotes, and an
+--- accidental leading `Bearer ` prefix. Rejects empty keys or keys containing
+--- internal whitespace or ASCII control characters.
+---@param raw any
+---@return string|nil, string|nil
+function M.sanitize_key(raw)
+  if type(raw) ~= "string" then
+    return nil, "loom: API key must be a non-empty string"
+  end
+
+  local s = raw
+  -- Strip bracketed paste sequences explicitly and any ANSI CSI escape sequences.
+  s = s:gsub("\27%[200~", "")
+  s = s:gsub("\27%[201~", "")
+  s = s:gsub("\27%[[0-9;?]*[ -/]*[@-~]", "")
+
+  -- Strip invisible Unicode chars often copied from web consoles.
+  s = s:gsub("\239\187\191", "") -- UTF-8 BOM / U+FEFF
+  s = s:gsub("\226\128\139", "") -- ZWSP / U+200B
+  s = s:gsub("\226\128\140", "") -- ZWNJ / U+200C
+  s = s:gsub("\226\128\141", "") -- ZWJ / U+200D
+  s = s:gsub("\226\129\160", "") -- Word Joiner / U+2060
+  s = s:gsub("\194\160", " ") -- NBSP / U+00A0 -> ASCII space for trimming/validation
+
+  s = vim.trim(s)
+  s = strip_matching_quotes(s)
+  s = s:gsub("^[Bb][Ee][Aa][Rr][Ee][Rr]%s+", "")
+  s = vim.trim(s)
+  s = strip_matching_quotes(s)
+
+  if s == "" then
+    return nil, "loom: API key must be a non-empty string"
+  end
+
+  if s:find("[%z\1-\31\127]") then
+    return nil, "loom: API key contains invalid control characters"
+  end
+
+  if s:find("%s") then
+    return nil, "loom: API key must not contain whitespace"
+  end
+
+  return s, nil
+end
+
+--- Return a safe masked representation of an API key (never exposing the raw key).
+---@param key string|nil
+---@return string
+function M.mask_key(key)
+  if type(key) ~= "string" or key == "" then
+    return "<empty>"
+  end
+  local len = #key
+  if len >= 12 then
+    return string.format("%s...%s (%d chars)", key:sub(1, 6), key:sub(-4), len)
+  end
+  return string.format("*** (%d chars)", len)
+end
+
+--- Validate and normalize a provider name against configured providers.
+--- Normalizes hyphens to underscores when matching a known provider
+--- (e.g. `opencode-go` -> `opencode_go`).
+---@param provider_name string
+---@return string|nil, string|nil
+function M.normalize_provider_name(provider_name)
+  local pname = trim_non_empty(provider_name)
+  if not pname then
+    return nil, "loom: provider name must be a non-empty string"
+  end
+
+  local cfg = get_config().get()
+  local providers = cfg and cfg.providers or {}
+  if type(providers[pname]) == "table" then
+    return pname, nil
+  end
+
+  local normalized = pname:gsub("%-", "_")
+  if type(providers[normalized]) == "table" then
+    return normalized, nil
+  end
+
+  local valid = {}
+  for name, def in pairs(providers) do
+    if type(def) == "table" then
+      valid[#valid + 1] = name
+    end
+  end
+  table.sort(valid)
+
+  if #valid > 0 then
+    return nil, string.format("loom: unknown provider %q (valid: %s)", pname, table.concat(valid, ", "))
+  end
+  return nil, string.format("loom: unknown provider %q", pname)
+end
+
 local function expand_home(path)
   if type(path) == "string" and path:sub(1, 1) == "~" then
     return vim.fn.expand(path)
@@ -63,13 +174,15 @@ end
 
 local function extract_opencode_key(entry)
   if type(entry) == "string" then
-    return trim_non_empty(entry)
+    return (M.sanitize_key(entry))
   end
   if type(entry) == "table" then
-    return trim_non_empty(entry.key)
-      or trim_non_empty(entry.api_key)
-      or trim_non_empty(entry.apiKey)
-      or trim_non_empty(entry.token)
+    for _, field in ipairs({ "key", "api_key", "apiKey", "token" }) do
+      local cleaned = M.sanitize_key(entry[field])
+      if cleaned then
+        return cleaned
+      end
+    end
   end
   return nil
 end
@@ -101,32 +214,53 @@ local function ordered_provider_names()
   return names
 end
 
+local function has_config_key(raw)
+  if type(raw) ~= "table" then
+    return false
+  end
+  if type(raw.api_key) == "function" then
+    local ok, val = pcall(raw.api_key)
+    if ok and M.sanitize_key(val) then
+      return true
+    end
+  elseif type(raw.api_key) == "string" and M.sanitize_key(raw.api_key) then
+    return true
+  end
+  return false
+end
+
+local function has_env_key(raw)
+  if type(raw) ~= "table" or type(raw.api_key_env) ~= "string" or raw.api_key_env == "" then
+    return false, nil
+  end
+  local env_val = vim.env[raw.api_key_env]
+  if M.sanitize_key(env_val) then
+    return true, raw.api_key_env
+  end
+  return false, raw.api_key_env
+end
+
 local function resolve_provider_key_source(provider_name, opts)
   local cfg = get_config().get()
   local raw = cfg.providers and cfg.providers[provider_name]
 
   if type(opts) == "table" and (opts.path ~= nil or opts.opencode_auth_file ~= nil) then
-    if type(raw) == "table" then
-      if type(raw.api_key) == "function" then
-        local ok, val = pcall(raw.api_key)
-        if ok and type(val) == "string" and val ~= "" then
-          return true, "config"
-        end
-      elseif type(raw.api_key) == "string" and raw.api_key ~= "" then
-        return true, "config"
-      end
-
-      if type(raw.api_key_env) == "string" and raw.api_key_env ~= "" then
-        local env_val = vim.env[raw.api_key_env]
-        if type(env_val) == "string" and env_val ~= "" then
-          return true, "env"
-        end
-      end
+    if has_config_key(raw) then
+      return true, "config"
     end
 
-    local key, source = M.get(provider_name, opts)
-    if key then
-      return true, source
+    local stored_key, stored_source = M.get_stored(provider_name, opts)
+    if stored_key then
+      return true, stored_source
+    end
+
+    if has_env_key(raw) then
+      return true, "env"
+    end
+
+    local oc_key, oc_source = M.get_opencode_cli(provider_name, opts)
+    if oc_key then
+      return true, oc_source
     end
     return false, nil
   end
@@ -140,10 +274,25 @@ end
 
 local function format_status_label(provider_name, opts)
   local has_key, source = resolve_provider_key_source(provider_name, opts)
-  if has_key then
-    return string.format("configured (%s)", source or "unknown")
+  if not has_key then
+    return "not set"
   end
-  return "not set"
+
+  local label = string.format("configured (%s)", source or "unknown")
+  if source == "config" then
+    local stored = M.get_stored(provider_name, opts)
+    if stored then
+      label = label .. " [shadows auth_file]"
+    end
+  elseif source == "auth_file" then
+    local cfg = get_config().get()
+    local raw = cfg.providers and cfg.providers[provider_name]
+    local env_set, env_name = has_env_key(raw)
+    if env_set and env_name then
+      label = string.format("%s [overrides env %s]", label, env_name)
+    end
+  end
+  return label
 end
 
 --- Return the resolved loom auth file path.
@@ -252,12 +401,11 @@ function M.save(data, opts)
   return true, nil
 end
 
---- Resolve a stored API key for `provider_name`.
---- Checks loom's auth.json first, then falls back to OpenCode CLI auth.json for `opencode_go`.
+--- Resolve a stored API key for `provider_name` from loom's auth.json only.
 ---@param provider_name string
 ---@param opts table|nil
 ---@return string|nil, string|nil
-function M.get(provider_name, opts)
+function M.get_stored(provider_name, opts)
   local pname = trim_non_empty(provider_name)
   if not pname then
     return nil, nil
@@ -265,27 +413,61 @@ function M.get(provider_name, opts)
 
   local data = M.load(opts)
   local entry = data[pname]
-  local key
-  if type(entry) == "table" then
-    key = trim_non_empty(entry.api_key)
-  elseif type(entry) == "string" then
-    key = trim_non_empty(entry)
+  if entry == nil and pname:find("-", 1, true) then
+    entry = data[pname:gsub("%-", "_")]
   end
+
+  local raw_key = nil
+  if type(entry) == "table" then
+    raw_key = entry.api_key
+  elseif type(entry) == "string" then
+    raw_key = entry
+  end
+
+  local key = M.sanitize_key(raw_key)
   if key then
     return key, "auth_file"
   end
 
-  if pname == "opencode_go" then
-    local oc_data = read_json_table(M.opencode_path(opts))
-    for _, candidate in ipairs({ "opencode-go", "opencode_go", "opencode" }) do
-      local oc_key = extract_opencode_key(oc_data[candidate])
-      if oc_key then
-        return oc_key, "opencode_cli"
-      end
+  return nil, nil
+end
+
+--- Resolve an API key for `opencode_go` from OpenCode CLI's auth.json fallback.
+---@param provider_name string
+---@param opts table|nil
+---@return string|nil, string|nil
+function M.get_opencode_cli(provider_name, opts)
+  local pname = trim_non_empty(provider_name)
+  if not pname then
+    return nil, nil
+  end
+  if pname ~= "opencode_go" and pname:gsub("%-", "_") ~= "opencode_go" then
+    return nil, nil
+  end
+
+  local oc_data = read_json_table(M.opencode_path(opts))
+  for _, candidate in ipairs({ "opencode-go", "opencode_go", "opencode" }) do
+    local oc_key = extract_opencode_key(oc_data[candidate])
+    if oc_key then
+      return oc_key, "opencode_cli"
     end
   end
 
   return nil, nil
+end
+
+--- Resolve a stored API key for `provider_name`.
+--- Checks loom's auth.json first, then falls back to OpenCode CLI auth.json for `opencode_go`.
+---@param provider_name string
+---@param opts table|nil
+---@return string|nil, string|nil
+function M.get(provider_name, opts)
+  local stored_key, stored_source = M.get_stored(provider_name, opts)
+  if stored_key then
+    return stored_key, stored_source
+  end
+
+  return M.get_opencode_cli(provider_name, opts)
 end
 
 --- Validate and store an API key for `provider_name` in auth.json.
@@ -294,19 +476,19 @@ end
 ---@param opts table|nil
 ---@return boolean, string|nil
 function M.set(provider_name, api_key, opts)
-  local pname = trim_non_empty(provider_name)
+  local pname, pname_err = M.normalize_provider_name(provider_name)
   if not pname then
-    return false, "loom: provider name must be a non-empty string"
+    return false, pname_err
   end
 
-  local trimmed = trim_non_empty(api_key)
-  if not trimmed then
-    return false, "loom: API key must be a non-empty string"
+  local cleaned, key_err = M.sanitize_key(api_key)
+  if not cleaned then
+    return false, key_err
   end
 
   local data = M.load(opts)
   data[pname] = {
-    api_key = trimmed,
+    api_key = cleaned,
     updated_at = os.date("!%Y-%m-%dT%H:%M:%SZ"),
   }
   return M.save(data, opts)
@@ -323,6 +505,13 @@ function M.delete(provider_name, opts)
   end
 
   local data = M.load(opts)
+  if data[pname] == nil then
+    local normalized = M.normalize_provider_name(pname)
+    if normalized then
+      pname = normalized
+    end
+  end
+
   data[pname] = nil
   return M.save(data, opts)
 end
@@ -351,28 +540,55 @@ function M.prompt_set(provider_name, opts)
       return false, "cancelled"
     end
 
-    local trimmed = trim_non_empty(raw_key)
-    if not trimmed then
+    if trim_non_empty(raw_key) == nil then
       vim.notify("loom: cancelled API key entry for " .. provider, vim.log.levels.INFO)
       return false, "cancelled"
     end
 
-    local ok_set, err = M.set(provider, trimmed, opts)
+    local cleaned, key_err = M.sanitize_key(raw_key)
+    if not cleaned then
+      if key_err == "loom: API key must be a non-empty string" then
+        vim.notify("loom: cancelled API key entry for " .. provider, vim.log.levels.INFO)
+        return false, "cancelled"
+      end
+      vim.notify(key_err or ("loom: invalid API key for " .. provider), vim.log.levels.ERROR)
+      return false, key_err
+    end
+
+    local ok_set, err = M.set(provider, cleaned, opts)
     if not ok_set then
       vim.notify(err or ("loom: failed to save API key for " .. provider), vim.log.levels.ERROR)
       return false, err
     end
 
     vim.notify(
-      string.format("loom: saved API key for %s", provider),
+      string.format("loom: saved API key for %s (%s)", provider, M.mask_key(cleaned)),
       vim.log.levels.INFO
     )
+
+    local cfg = get_config().get()
+    local raw = cfg.providers and cfg.providers[provider]
+    if has_config_key(raw) then
+      vim.notify(
+        string.format(
+          "loom: warning: explicit config api_key is set and shadows the saved auth.json key for %s",
+          provider
+        ),
+        vim.log.levels.WARN
+      )
+    end
+
     return true, nil
   end
 
   local explicit = trim_non_empty(provider_name)
   if explicit then
-    return prompt_for_provider(explicit)
+    local normalized, norm_err = M.normalize_provider_name(explicit)
+    if not normalized then
+      vim.notify(norm_err, vim.log.levels.ERROR)
+      return false, norm_err
+    end
+    return prompt_for_provider(normalized)
   end
 
   local names = ordered_provider_names()
@@ -384,6 +600,7 @@ function M.prompt_set(provider_name, opts)
 
   local active = get_config().get().provider
   local result_ok, result_err = nil, nil
+  local use_injected_input = type(opts.input_fn) == "function"
 
   vim.ui.select(names, {
     prompt = "Loom auth: select provider",
@@ -398,7 +615,13 @@ function M.prompt_set(provider_name, opts)
     if not choice then
       return
     end
-    result_ok, result_err = prompt_for_provider(choice)
+    if use_injected_input then
+      result_ok, result_err = prompt_for_provider(choice)
+    else
+      vim.schedule(function()
+        prompt_for_provider(choice)
+      end)
+    end
   end)
 
   return result_ok, result_err

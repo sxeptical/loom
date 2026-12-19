@@ -144,6 +144,13 @@ describe("loom.config", function()
     end)
 
     it("resolves api_key from env var, explicit string, and function with proper precedence", function()
+      local isolated_auth = vim.fn.tempname() .. "_config_spec_auth.json"
+      local isolated_oc = vim.fn.tempname() .. "_config_spec_oc.json"
+      config.setup({
+        auth_file = isolated_auth,
+        opencode_auth_file = isolated_oc,
+      })
+
       vim.env.OPENCODE_API_KEY = "from-env"
       local p1 = config.get_provider("opencode_go")
       assert_eq(p1.api_key, "from-env")
@@ -156,6 +163,8 @@ describe("loom.config", function()
       -- Explicit string overrides env var
       vim.env.OPENCODE_API_KEY = "from-env"
       config.setup({
+        auth_file = isolated_auth,
+        opencode_auth_file = isolated_oc,
         providers = {
           opencode_go = { api_key = "from-string" },
         },
@@ -165,6 +174,8 @@ describe("loom.config", function()
 
       -- Explicit function overrides env var
       config.setup({
+        auth_file = isolated_auth,
+        opencode_auth_file = isolated_oc,
         providers = {
           opencode_go = {
             api_key = function()
@@ -178,6 +189,8 @@ describe("loom.config", function()
 
       -- Failing or empty-returning function falls back to env var
       config.setup({
+        auth_file = isolated_auth,
+        opencode_auth_file = isolated_oc,
         providers = {
           opencode_go = {
             api_key = function()

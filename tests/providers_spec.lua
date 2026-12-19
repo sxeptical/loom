@@ -7,6 +7,8 @@ local gemini = require("loom.providers.gemini")
 
 describe("loom.providers", function()
   local saved_env = {}
+  local isolated_auth_file
+  local isolated_opencode_file
   local env_keys = {
     "OPENCODE_API_KEY",
     "OPENAI_API_KEY",
@@ -21,7 +23,12 @@ describe("loom.providers", function()
       vim.env[k] = nil
     end
     http._transport = nil
-    config.setup(nil)
+    isolated_auth_file = vim.fn.tempname() .. "_providers_spec_auth.json"
+    isolated_opencode_file = vim.fn.tempname() .. "_providers_spec_oc.json"
+    config.setup({
+      auth_file = isolated_auth_file,
+      opencode_auth_file = isolated_opencode_file,
+    })
   end)
 
   after_each(function()
@@ -69,8 +76,10 @@ describe("loom.providers", function()
 
       assert_eq(built.url, "https://opencode.ai/inference/go/openai/v1/chat/completions")
       assert_eq(built.method, "POST")
-      assert_eq(built.headers["authorization"], "Bearer og-key")
-      assert_eq(built.headers["content-type"], "application/json")
+      assert_eq(built.headers["Authorization"], "Bearer og-key")
+      assert_eq(built.headers["Content-Type"], "application/json")
+      assert_nil(built.headers["authorization"])
+      assert_nil(built.headers["content-type"])
       assert_eq(built.body.model, "kimi-k3")
       assert_eq(built.body.stream, true)
       assert_eq(built.body.stream_options, { include_usage = true })
@@ -290,7 +299,8 @@ describe("loom.providers", function()
       assert_eq(built.url, "https://api.anthropic.com/v1/messages")
       assert_eq(built.headers["x-api-key"], "ant-key")
       assert_eq(built.headers["anthropic-version"], "2023-06-01")
-      assert_eq(built.headers["content-type"], "application/json")
+      assert_eq(built.headers["Content-Type"], "application/json")
+      assert_nil(built.headers["content-type"])
       assert_eq(built.body.system, "Rule 1\n\nRule 2")
       assert_eq(built.body.stream, true)
       assert_eq(built.body.max_tokens, 4096)
@@ -549,6 +559,8 @@ describe("loom.providers", function()
         "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
       )
       assert_eq(built.headers["x-goog-api-key"], "gem-key")
+      assert_eq(built.headers["Content-Type"], "application/json")
+      assert_nil(built.headers["content-type"])
       assert_eq(built.body.systemInstruction, { parts = { { text = "Sys prompt" } } })
       assert_eq(built.body.generationConfig, {
         temperature = 0.5,
@@ -708,6 +720,7 @@ describe("loom.providers", function()
       })
 
       assert_eq(captured_opts.url, "http://127.0.0.1:11434/v1/chat/completions")
+      assert_nil(captured_opts.headers["Authorization"])
       assert_nil(captured_opts.headers["authorization"])
       assert_eq(done_res.content, "ok")
     end)
@@ -797,7 +810,10 @@ describe("loom.providers", function()
       })
 
       assert_eq(captured_requests[1].url, "https://opencode.ai/inference/go/v1/models")
-      assert_eq(captured_requests[1].headers["authorization"], "Bearer og-secret")
+      assert_eq(captured_requests[1].headers["Authorization"], "Bearer og-secret")
+      assert_eq(captured_requests[1].headers["Accept"], "application/json")
+      assert_nil(captured_requests[1].headers["authorization"])
+      assert_nil(captured_requests[1].headers["accept"])
       assert_eq(og_models, { "glm-5.3-flash", "kimi-k3" })
 
       local gem_models = nil
@@ -809,11 +825,16 @@ describe("loom.providers", function()
 
       assert_eq(captured_requests[2].url, "https://generativelanguage.googleapis.com/v1beta/models")
       assert_eq(captured_requests[2].headers["x-goog-api-key"], "gem-secret")
+      assert_eq(captured_requests[2].headers["Accept"], "application/json")
       assert_eq(gem_models, { "gemini-2.5-flash", "gemini-2.5-pro" })
 
       -- Single-arg callbacks form and Anthropic headers
       vim.env.ANTHROPIC_API_KEY = "ant-secret"
-      config.setup({ provider = "anthropic" })
+      config.setup({
+        provider = "anthropic",
+        auth_file = isolated_auth_file,
+        opencode_auth_file = isolated_opencode_file,
+      })
       http._transport = {
         request_json = function(opts)
           table.insert(captured_requests, opts)
@@ -830,7 +851,149 @@ describe("loom.providers", function()
       assert_eq(captured_requests[3].url, "https://api.anthropic.com/v1/models")
       assert_eq(captured_requests[3].headers["x-api-key"], "ant-secret")
       assert_eq(captured_requests[3].headers["anthropic-version"], "2023-06-01")
+      assert_eq(captured_requests[3].headers["Accept"], "application/json")
       assert_eq(ant_models, { "claude-sonnet-4-20250514" })
+    end)
+
+    it("merges cfg.headers case-insensitively without duplicate Authorization or Content-Type headers", function()
+      local built_openai = openai.build_request({
+        adapter = "openai",
+        base_url = "https://api.openai.com/v1",
+        api_key = "default-key",
+        model = "gpt-4o",
+        headers = {
+          authorization = "Bearer custom-override",
+          ["content-type"] = "application/json; charset=utf-8",
+        },
+      }, {
+        messages = { { role = "user", content = "hi" } },
+      })
+
+      assert_nil(built_openai.headers["Authorization"])
+      assert_eq(built_openai.headers["authorization"], "Bearer custom-override")
+      assert_nil(built_openai.headers["Content-Type"])
+      assert_eq(built_openai.headers["content-type"], "application/json; charset=utf-8")
+
+      local captured_req = nil
+      config.setup({
+        auth_file = isolated_auth_file,
+        opencode_auth_file = isolated_opencode_file,
+        providers = {
+          opencode_go = {
+            api_key = "cfg-key",
+            headers = {
+              authorization = "Bearer list-override",
+              accept = "application/vnd.custom+json",
+            },
+          },
+        },
+      })
+      http._transport = {
+        request_json = function(opts)
+          captured_req = opts
+          opts.on_done({ data = { { id = "kimi-k3" } } }, 200)
+          return { cancel = function() end, is_cancelled = function() return false end }
+        end,
+      }
+      providers.list_models({}, { on_done = function() end })
+      assert_nil(captured_req.headers["Authorization"])
+      assert_eq(captured_req.headers["authorization"], "Bearer list-override")
+      assert_nil(captured_req.headers["Accept"])
+      assert_eq(captured_req.headers["accept"], "application/vnd.custom+json")
+    end)
+
+    it("enriches 401 and 403 errors with provider and api_key_source without leaking keys", function()
+      local secret = "oc_sk_topsecret_do_not_leak_401_403"
+      vim.env.OPENCODE_API_KEY = secret
+
+      for _, status_code in ipairs({ 401, 403 }) do
+        -- Test providers.stream
+        http._transport = function(_cmd, sys_opts, on_exit)
+          sys_opts.stdout(
+            nil,
+            string.format("HTTP/1.1 %d Unauthorized\r\n\r\n{\"error\":\"invalid api key\"}", status_code)
+          )
+          on_exit({ code = 0 })
+          return { kill = function() end }
+        end
+
+        local stream_err = nil
+        providers.stream({
+          messages = { { role = "user", content = "hi" } },
+        }, {
+          on_error = function(err)
+            stream_err = err
+          end,
+        })
+        flush_scheduled()
+
+        assert_truthy(stream_err)
+        assert_eq(stream_err.status, status_code)
+        assert_eq(stream_err.provider, "opencode_go")
+        assert_eq(stream_err.api_key_source, "env")
+        assert_match(stream_err.message, "provider=opencode_go")
+        assert_match(stream_err.message, "key_source=env")
+        assert_match(stream_err.message, ":LoomStatus")
+        assert_match(stream_err.message, ":LoomAuth")
+        assert_falsy(stream_err.message:find(secret, 1, true))
+
+        -- Test providers.list_models
+        local list_err = nil
+        providers.list_models({}, {
+          on_error = function(err)
+            list_err = err
+          end,
+        })
+        flush_scheduled()
+
+        assert_truthy(list_err)
+        assert_eq(list_err.status, status_code)
+        assert_eq(list_err.provider, "opencode_go")
+        assert_eq(list_err.api_key_source, "env")
+        assert_match(list_err.message, "provider=opencode_go")
+        assert_match(list_err.message, "key_source=env")
+        assert_falsy(list_err.message:find(secret, 1, true))
+      end
+
+      -- Non-auth HTTP errors (e.g. 500) must not be altered with key_source
+      http._transport = function(_cmd, sys_opts, on_exit)
+        sys_opts.stdout(nil, "HTTP/1.1 500 Internal Server Error\r\n\r\nupstream error")
+        on_exit({ code = 0 })
+        return { kill = function() end }
+      end
+      local err_500 = nil
+      providers.list_models({}, {
+        on_error = function(err)
+          err_500 = err
+        end,
+      })
+      flush_scheduled()
+      assert_eq(err_500.status, 500)
+      assert_falsy(err_500.message:find("key_source=", 1, true))
+
+      -- Test loom.select_model surfaces actionable 401 notice without leaking secret
+      local loom = require("loom")
+      local orig_notify = vim.notify
+      local notices = {}
+      vim.notify = function(msg, level)
+        notices[#notices + 1] = { msg = tostring(msg), level = level }
+      end
+      http._transport = function(_cmd, sys_opts, on_exit)
+        sys_opts.stdout(nil, "HTTP/1.1 401 Unauthorized\r\n\r\ninvalid token")
+        on_exit({ code = 0 })
+        return { kill = function() end }
+      end
+      loom.select_model("chat")
+      flush_scheduled()
+      vim.notify = orig_notify
+
+      assert_truthy(#notices >= 1)
+      local last = notices[#notices]
+      assert_eq(last.level, vim.log.levels.ERROR)
+      assert_match(last.msg, "provider=opencode_go")
+      assert_match(last.msg, "key_source=env")
+      assert_match(last.msg, ":LoomAuth")
+      assert_falsy(last.msg:find(secret, 1, true))
     end)
   end)
 end)

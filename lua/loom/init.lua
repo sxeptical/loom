@@ -101,12 +101,19 @@ function M.show_status()
     return msg
   end
 
+  local auth = load_optional("loom.auth")
   local key_status
   if provider.api_key then
     if provider.api_key_source then
       key_status = string.format("configured (%s)", provider.api_key_source)
     else
       key_status = "configured"
+    end
+    if auth and type(auth.mask_key) == "function" then
+      key_status = string.format("%s [%s]", key_status, auth.mask_key(provider.api_key))
+    end
+    if provider.api_key_source == "config" and auth and type(auth.get_stored) == "function" and auth.get_stored(provider.name) then
+      key_status = key_status .. " [shadows auth_file]"
     end
   elseif provider.api_key_env then
     key_status = string.format("missing (%s; run :LoomAuth)", provider.api_key_env)
@@ -166,6 +173,12 @@ function M.select_model(role)
     end,
     on_error = function(err)
       local msg = type(err) == "table" and err.message or tostring(err)
+      if type(err) == "table" and (err.status == 401 or err.status == 403) and not msg:find("key_source=", 1, true) then
+        local provider = config.get_provider()
+        local pname = err.provider or (provider and provider.name) or "unknown"
+        local source = err.api_key_source or (provider and provider.api_key_source) or "none"
+        msg = string.format("%s (provider=%s, key_source=%s; check :LoomStatus or :LoomAuth)", msg, pname, source)
+      end
       vim.notify("loom: failed to list models: " .. msg, vim.log.levels.ERROR)
     end,
   })

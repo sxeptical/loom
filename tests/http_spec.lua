@@ -355,6 +355,79 @@ describe("loom.http", function()
       assert_eq(seen, { "first" })
       assert_eq(done_called, false)
     end)
+
+    it("deduplicates request headers case-insensitively with canonical casing winning", function()
+      local captured_cmd = nil
+      http._transport = function(cmd, sys_opts, on_exit)
+        captured_cmd = cmd
+        sys_opts.stdout(nil, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: ok\n\n")
+        on_exit({ code = 0 })
+        return { kill = function() end }
+      end
+
+      http.stream_request({
+        url = "https://example.test/v1/chat/completions",
+        headers = {
+          authorization = "Bearer lower-key",
+          Authorization = "Bearer canonical-key",
+          ["content-type"] = "text/plain",
+          ["Content-Type"] = "application/json",
+          ["X-Custom"] = "one",
+        },
+        body = { ping = true },
+        on_done = function() end,
+      })
+
+      flush_scheduled()
+      assert_truthy(captured_cmd)
+
+      local header_args = {}
+      local auth_headers = {}
+      local ct_headers = {}
+      for i = 1, #captured_cmd do
+        if captured_cmd[i] == "-H" then
+          local h = captured_cmd[i + 1]
+          table.insert(header_args, h)
+          if h:lower():match("^authorization:") then
+            table.insert(auth_headers, h)
+          elseif h:lower():match("^content%-type:") then
+            table.insert(ct_headers, h)
+          end
+        end
+      end
+
+      assert_eq(auth_headers, { "Authorization: Bearer canonical-key" })
+      assert_eq(ct_headers, { "Content-Type: application/json" })
+      assert_truthy(vim.tbl_contains(header_args, "X-Custom: one"))
+    end)
+
+    it("does not emit duplicate Content-Type when lowercase content-type is passed with a table body", function()
+      local captured_cmd = nil
+      http._transport = function(cmd, sys_opts, on_exit)
+        captured_cmd = cmd
+        sys_opts.stdout(nil, "HTTP/1.1 200 OK\r\n\r\ndata: ok\n\n")
+        on_exit({ code = 0 })
+        return { kill = function() end }
+      end
+
+      http.stream_request({
+        url = "https://example.test/v1/chat/completions",
+        headers = {
+          ["content-type"] = "application/vnd.custom+json",
+        },
+        body = { ok = true },
+        on_done = function() end,
+      })
+
+      flush_scheduled()
+      local ct_headers = {}
+      for i = 1, #captured_cmd do
+        if captured_cmd[i] == "-H" and captured_cmd[i + 1]:lower():match("^content%-type:") then
+          table.insert(ct_headers, captured_cmd[i + 1])
+        end
+      end
+      assert_eq(ct_headers, { "content-type: application/vnd.custom+json" })
+    end)
   end)
 
   describe("request_json", function()
@@ -442,6 +515,44 @@ describe("loom.http", function()
       saved_exit({ code = 0 })
       flush_scheduled()
       assert_eq(called, false)
+    end)
+
+    it("deduplicates Authorization and Accept headers case-insensitively", function()
+      local captured_cmd = nil
+      http._transport = function(cmd, sys_opts, on_exit)
+        captured_cmd = cmd
+        sys_opts.stdout(nil, 'HTTP/1.1 200 OK\r\n\r\n{"data":[]}')
+        on_exit({ code = 0 })
+        return { kill = function() end }
+      end
+
+      http.request_json({
+        url = "https://example.test/models",
+        headers = {
+          authorization = "Bearer dup-lower",
+          Authorization = "Bearer canonical",
+          accept = "text/plain",
+          Accept = "application/json",
+        },
+        on_done = function() end,
+      })
+
+      flush_scheduled()
+      local auth_headers = {}
+      local accept_headers = {}
+      for i = 1, #captured_cmd do
+        if captured_cmd[i] == "-H" then
+          local h = captured_cmd[i + 1]
+          if h:lower():match("^authorization:") then
+            table.insert(auth_headers, h)
+          elseif h:lower():match("^accept:") then
+            table.insert(accept_headers, h)
+          end
+        end
+      end
+
+      assert_eq(auth_headers, { "Authorization: Bearer canonical" })
+      assert_eq(accept_headers, { "Accept: application/json" })
     end)
   end)
 end)

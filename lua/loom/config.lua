@@ -82,10 +82,29 @@ function M.get()
   return state
 end
 
+local function get_auth_module()
+  local ok_auth, auth = pcall(require, "loom.auth")
+  if ok_auth and type(auth) == "table" then
+    return auth
+  end
+  return nil
+end
+
+local function sanitize_api_key(val, auth)
+  if auth and type(auth.sanitize_key) == "function" then
+    return (auth.sanitize_key(val))
+  end
+  if type(val) ~= "string" then
+    return nil
+  end
+  local trimmed = vim.trim(val)
+  return trimmed ~= "" and trimmed or nil
+end
+
 --- Resolve a provider configuration by name (defaults to active provider).
 --- Resolves `api_key` in order: explicit `api_key` (function/string),
---- `vim.env[cfg.api_key_env]`, local `loom` auth file, and OpenCode CLI
---- auth file fallback (for `opencode_go`).
+--- local `loom` auth file (`:LoomAuth`), `vim.env[cfg.api_key_env]`, and
+--- OpenCode CLI auth file fallback (for `opencode_go`).
 ---@param name string|nil
 ---@return table|nil, string|nil
 function M.get_provider(name)
@@ -105,35 +124,53 @@ function M.get_provider(name)
     resolved.models_url = (resolved.models_url:gsub("/+$", ""))
   end
 
+  local auth = get_auth_module()
   local api_key = nil
   local api_key_source = nil
+
+  -- 1. Explicit config api_key (function or string)
   if type(raw.api_key) == "function" then
     local ok, val = pcall(raw.api_key)
-    if ok and type(val) == "string" and val ~= "" then
-      api_key = val
+    if ok then
+      local cleaned = sanitize_api_key(val, auth)
+      if cleaned then
+        api_key = cleaned
+        api_key_source = "config"
+      end
+    end
+  elseif type(raw.api_key) == "string" then
+    local cleaned = sanitize_api_key(raw.api_key, auth)
+    if cleaned then
+      api_key = cleaned
       api_key_source = "config"
     end
-  elseif type(raw.api_key) == "string" and raw.api_key ~= "" then
-    api_key = raw.api_key
-    api_key_source = "config"
   end
 
+  -- 2. Local loom auth.json (:LoomAuth)
+  if not api_key and auth and type(auth.get_stored) == "function" then
+    local stored_key, source = auth.get_stored(provider_name)
+    if type(stored_key) == "string" and stored_key ~= "" then
+      api_key = stored_key
+      api_key_source = source
+    end
+  end
+
+  -- 3. Environment variable (api_key_env)
   if not api_key and type(raw.api_key_env) == "string" and raw.api_key_env ~= "" then
     local env_val = vim.env[raw.api_key_env]
-    if type(env_val) == "string" and env_val ~= "" then
-      api_key = env_val
+    local cleaned = sanitize_api_key(env_val, auth)
+    if cleaned then
+      api_key = cleaned
       api_key_source = "env"
     end
   end
 
-  if not api_key then
-    local ok_auth, auth = pcall(require, "loom.auth")
-    if ok_auth and type(auth) == "table" and type(auth.get) == "function" then
-      local stored_key, source = auth.get(provider_name)
-      if type(stored_key) == "string" and stored_key ~= "" then
-        api_key = stored_key
-        api_key_source = source
-      end
+  -- 4. OpenCode CLI auth.json fallback (for opencode_go)
+  if not api_key and auth and type(auth.get_opencode_cli) == "function" then
+    local oc_key, source = auth.get_opencode_cli(provider_name)
+    if type(oc_key) == "string" and oc_key ~= "" then
+      api_key = oc_key
+      api_key_source = source
     end
   end
 

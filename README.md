@@ -96,16 +96,18 @@ Calling `require("loom").setup(opts)` deep-merges your overrides onto the defaul
 `loom` resolves a provider's API key in the following precedence order:
 
 1. **Explicit config (`config`)** — `providers.<name>.api_key` (a `function()` returning a key, or a string).
-2. **Environment variable (`env`)** — `vim.env[providers.<name>.api_key_env]`.
-3. **Local `loom` auth file (`auth_file`)** — saved via `:LoomAuth` at `stdpath("data")/loom/auth.json` (parent directory `0700`, file `0600`; override path with `auth_file`).
+2. **Local `loom` auth file (`auth_file`)** — saved via `:LoomAuth` at `stdpath("data")/loom/auth.json` (parent directory `0700`, file `0600`; override path with `auth_file`). Takes precedence over shell environment variables so `:LoomAuth` takes effect immediately.
+3. **Environment variable (`env`)** — `vim.env[providers.<name>.api_key_env]`.
 4. **OpenCode CLI fallback (`opencode_cli`)** — for `opencode_go`, automatically reads `$XDG_DATA_HOME/opencode/auth.json` (default `~/.local/share/opencode/auth.json`; override path with `opencode_auth_file`).
+
+All resolved and saved keys are automatically sanitized (stripping bracketed-paste / ANSI escapes, BOM/zero-width chars, surrounding quotes, and an accidental `Bearer ` prefix) and validated against control characters or internal whitespace.
 
 Manage local credentials directly from Neovim without putting secrets in your dotfiles:
 
-- `:LoomAuth` — pick a configured provider via `vim.ui.select` and enter the key securely via `inputsecret()`.
-- `:LoomAuth <provider>` — prompt for and store a key for `<provider>`.
-- `:LoomAuth status` — show each provider's auth status and source (`config`, `env`, `auth_file`, `opencode_cli`) without ever printing raw keys.
-- `:LoomAuth logout [provider]` — remove the stored key for `[provider]` (defaults to the active provider).
+- `:LoomAuth` — pick a configured provider via `vim.ui.select` and enter the key securely via `inputsecret()`, printing a masked confirmation (`prefix...suffix (N chars)`).
+- `:LoomAuth <provider>` — prompt for and store a key for `<provider>` (normalizes hyphens to underscores, e.g. `:LoomAuth opencode-go` -> `opencode_go`).
+- `:LoomAuth status` — show each provider's auth status and source (`config`, `auth_file`, `env`, `opencode_cli`) without ever printing raw keys.
+- `:LoomAuth logout [provider]` — remove the stored key for `[provider]` (defaults to the active provider), falling back to `env` or `opencode_cli` if present.
 - `:LoomAuth clear [provider|all]` — remove a provider's stored key, or `all` to clear every entry in `auth.json`.
 
 ### OpenCode Go (default)

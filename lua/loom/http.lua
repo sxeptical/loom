@@ -309,27 +309,36 @@ local function build_curl_request(opts, streaming)
   cmd[#cmd + 1] = "-X"
   cmd[#cmd + 1] = method
 
-  local headers = {}
-  local has_content_type = false
+  local headers_by_lower = {}
+  local header_names_by_lower = {}
   if type(opts.headers) == "table" then
-    for k, v in pairs(opts.headers) do
+    local raw_keys = vim.tbl_keys(opts.headers)
+    table.sort(raw_keys, function(a, b)
+      local la, lb = a:lower(), b:lower()
+      if la == lb then
+        return a > b
+      end
+      return la < lb
+    end)
+    for _, k in ipairs(raw_keys) do
+      local v = opts.headers[k]
       if v ~= nil then
-        headers[k] = tostring(v)
-        if k:lower() == "content-type" then
-          has_content_type = true
-        end
+        local lk = k:lower()
+        header_names_by_lower[lk] = k
+        headers_by_lower[lk] = tostring(v)
       end
     end
   end
-  if body_is_table and not has_content_type then
-    headers["Content-Type"] = "application/json"
+  if body_is_table and not headers_by_lower["content-type"] then
+    header_names_by_lower["content-type"] = "Content-Type"
+    headers_by_lower["content-type"] = "application/json"
   end
 
-  local header_keys = vim.tbl_keys(headers)
-  table.sort(header_keys)
-  for _, k in ipairs(header_keys) do
+  local sorted_lowers = vim.tbl_keys(headers_by_lower)
+  table.sort(sorted_lowers)
+  for _, lk in ipairs(sorted_lowers) do
     cmd[#cmd + 1] = "-H"
-    cmd[#cmd + 1] = k .. ": " .. headers[k]
+    cmd[#cmd + 1] = header_names_by_lower[lk] .. ": " .. headers_by_lower[lk]
   end
 
   if body_str ~= nil then

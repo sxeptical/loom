@@ -140,13 +140,19 @@ function M.build_request(cfg, req)
 
   local headers = {
     ["anthropic-version"] = cfg.anthropic_version or "2023-06-01",
-    ["content-type"] = "application/json",
+    ["Content-Type"] = "application/json",
   }
   if type(cfg.api_key) == "string" and cfg.api_key ~= "" then
     headers["x-api-key"] = cfg.api_key
   end
   if type(cfg.headers) == "table" then
     for k, v in pairs(cfg.headers) do
+      local lk = tostring(k):lower()
+      for existing_k in pairs(headers) do
+        if tostring(existing_k):lower() == lk and existing_k ~= k then
+          headers[existing_k] = nil
+        end
+      end
       headers[k] = v
     end
   end

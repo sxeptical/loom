@@ -77,6 +77,48 @@ local function check_api_key(cfg, target_url)
   return false, string.format("Missing API key for %s.", provider_label)
 end
 
+local function merge_headers(base, overrides)
+  if type(overrides) ~= "table" then
+    return base
+  end
+  for k, v in pairs(overrides) do
+    local lk = tostring(k):lower()
+    for existing_k in pairs(base) do
+      if tostring(existing_k):lower() == lk and existing_k ~= k then
+        base[existing_k] = nil
+      end
+    end
+    base[k] = v
+  end
+  return base
+end
+
+local function enrich_auth_error(err, cfg)
+  if type(err) ~= "table" then
+    return err
+  end
+  if err.status ~= 401 and err.status ~= 403 then
+    return err
+  end
+
+  local provider_label = (type(cfg) == "table" and (cfg.name or cfg.adapter)) or "unknown"
+  local key_source = (type(cfg) == "table" and cfg.api_key_source) or "none"
+  local base_msg = type(err.message) == "string" and err.message or tostring(err.message or ("HTTP " .. tostring(err.status)))
+
+  local enriched = vim.tbl_extend("force", {}, err)
+  enriched.provider = provider_label
+  enriched.api_key_source = key_source
+  if not base_msg:find("key_source=", 1, true) then
+    enriched.message = string.format(
+      "%s (provider=%s, key_source=%s; check :LoomStatus or :LoomAuth)",
+      base_msg,
+      provider_label,
+      key_source
+    )
+  end
+  return enriched
+end
+
 local function get_timeout_ms(req, cfg)
   if req and req.timeout_ms ~= nil then
     return req.timeout_ms
@@ -206,7 +248,7 @@ function M.stream(req, callbacks)
     end,
     on_error = function(err)
       if callbacks.on_error then
-        callbacks.on_error(err)
+        callbacks.on_error(enrich_auth_error(err, cfg))
       end
     end,
   })
@@ -252,7 +294,7 @@ function M.list_models(opts, callbacks)
 
   local adapter_name = cfg.adapter or "openai"
   local headers = {
-    ["accept"] = "application/json",
+    ["Accept"] = "application/json",
   }
   if adapter_name == "anthropic" then
     headers["anthropic-version"] = cfg.anthropic_version or "2023-06-01"
@@ -265,14 +307,10 @@ function M.list_models(opts, callbacks)
     end
   else
     if type(cfg.api_key) == "string" and cfg.api_key ~= "" then
-      headers["authorization"] = "Bearer " .. cfg.api_key
+      headers["Authorization"] = "Bearer " .. cfg.api_key
     end
   end
-  if type(cfg.headers) == "table" then
-    for k, v in pairs(cfg.headers) do
-      headers[k] = v
-    end
-  end
+  merge_headers(headers, cfg.headers)
 
   local http = require("loom.http")
   return http.request_json({
@@ -288,7 +326,7 @@ function M.list_models(opts, callbacks)
     end,
     on_error = function(err)
       if callbacks.on_error then
-        callbacks.on_error(err)
+        callbacks.on_error(enrich_auth_error(err, cfg))
       end
     end,
   })

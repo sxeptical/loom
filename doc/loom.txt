@@ -127,14 +127,21 @@ Each provider entry accepts:
 Authentication & Key Resolution~                                  *loom-auth*
   For every provider, API keys are resolved in order:
     1. `config`: explicit `api_key` (function or string).
-    2. `env`: environment variable named by `api_key_env`.
-    3. `auth_file`: key stored locally via |:LoomAuth| in
+    2. `auth_file`: key stored locally via |:LoomAuth| in
        `stdpath("data")/loom/auth.json` (created with `0700` directory and
        `0600` file permissions; override with top-level `auth_file`).
+       Takes precedence over shell environment variables so |:LoomAuth|
+       takes effect immediately.
+    3. `env`: environment variable named by `api_key_env`.
     4. `opencode_cli`: for `opencode_go`, auto-detected from OpenCode CLI's
        `$XDG_DATA_HOME/opencode/auth.json` (default
        `~/.local/share/opencode/auth.json`; override with
        `opencode_auth_file`).
+
+  Keys are sanitized automatically (stripping terminal paste/ANSI escapes,
+  invisible Unicode characters, surrounding quotes, and an accidental
+  `Bearer ` prefix) and validated against control characters or internal
+  whitespace.
 
 OpenCode Go (default)~
   Authenticate via |:LoomAuth|, an existing OpenCode CLI login, or by
@@ -181,10 +188,11 @@ Local Ollama~
 :LoomAuth [provider|status|logout|clear] [provider|all]
     Manage locally stored provider API keys in `auth.json` (`0600` perms):
     - `:LoomAuth` prompts to select a provider and enter a key via
-      `inputsecret()`.
-    - `:LoomAuth <provider>` prompts for and saves a key for `<provider>`.
+      `inputsecret()`, showing a masked confirmation (`prefix...suffix (N chars)`).
+    - `:LoomAuth <provider>` prompts for and saves a key for `<provider>`
+      (hyphens normalize to underscores, e.g. `opencode-go` -> `opencode_go`).
     - `:LoomAuth status` displays each provider's auth status and source
-      (`config`, `env`, `auth_file`, `opencode_cli`) without showing keys.
+      (`config`, `auth_file`, `env`, `opencode_cli`) without showing keys.
     - `:LoomAuth logout [provider]` removes the stored key for `[provider]`
       (defaults to the active provider).
     - `:LoomAuth clear [provider|all]` removes a provider's stored key, or
