@@ -40,7 +40,7 @@ nvim -u scripts/minimal_init.lua README.md
 
 3. Inside Neovim:
    - Run `:LoomStatus` to verify the active provider, models, and API key status.
-   - Run `:LoomModels` (or `:LoomModels completion` / `:LoomModels all`) to fetch live models from `https://opencode.ai/inference/go/v1/models` and switch on the fly via `vim.ui.select`.
+   - Run `:LoomModels` (or `:LoomModels completion` / `:LoomModels all`) to fetch live models from `https://opencode.ai/inference/go/v1/models` and switch on the fly in an interactive floating model picker (highlighting the active model with `LoomActiveModel`, with `j`/`k` navigation and `/` filtering).
    - Start typing in Insert mode to receive ghost-text suggestions (`<Tab>` to accept, `<M-Right>` next word, `<M-Down>` next line, `<C-e>` dismiss).
    - Visually select lines and press `<leader>ae` (or run `:LoomEdit`) to stream an inline edit, then press `ga` to accept, `gr` to reject, or `gf` to refine.
    - Press `<leader>ac` (or run `:LoomChat`) to open the multi-file agent sidebar.
@@ -275,7 +275,7 @@ require("loom").setup({
 | Command | Arguments | Description |
 | --- | --- | --- |
 | `:LoomAuth` | `[provider\|status\|logout\|clear] [provider\|all]` | Manage locally stored API keys (`0600` `auth.json`), check auth status (`status`), or remove keys (`logout`/`clear`). |
-| `:LoomModels` | `[chat\|completion\|all]` | Fetch available models from the active provider and switch via `vim.ui.select` (defaults to `chat`). |
+| `:LoomModels` | `[chat\|completion\|all]` | Fetch available models from the active provider and open the floating model picker with active-model highlighting, `j`/`k` navigation, and `/` filtering (defaults to `chat`). |
 | `:LoomStatus` | — | Display active provider, adapter, models, base URL, API key status & source, and subsystem states. |
 | `:LoomToggleGhost` | — | Toggle inline ghost-text autocomplete on or off. |
 | `:LoomComplete` | — | Manually trigger inline ghost-text completion at the cursor. |
@@ -325,6 +325,19 @@ Diff review keymaps (`ga`, `gr`, `gf`) are attached buffer-locally while an edit
 | `<Up>` / `<Down>` | `n` | Previous / next prompt history entry |
 | `<C-p>` / `<C-n>` | `i` | Previous / next prompt history entry |
 
+### Floating Model Picker (`:LoomModels`)
+
+Opens centered with the active model highlighted (`● <model>  [active]` via `LoomActiveModel`) and pre-focused.
+
+| Keymap | Mode | Action |
+| --- | --- | --- |
+| `j` / `k` / `<Down>` / `<Up>` | `n` | Move selection |
+| `/` / `f` | `n` | Filter models (case-insensitive substring match) |
+| `c` / `<BS>` | `n` | Clear active filter and return cursor to active model |
+| `<CR>` | `n` | Select highlighted model |
+| `<Esc>` | `n` | Clear active filter if filtered, otherwise close picker |
+| `q` / `<C-c>` | `n` | Close picker without changing model |
+
 ### Agent Chat Sidebar
 
 | Keymap | Mode | Scope | Action | Config Key |
@@ -365,8 +378,11 @@ All highlight groups are defined with `default = true` and re-applied on `ColorS
 | `LoomDiffAdd` | `DiffAdd` | Added or modified lines in inline diff review |
 | `LoomDiffDelete` | `DiffDelete` | Deleted original lines rendered as virtual lines |
 | `LoomStatus` | `StatusLine` | Inline status indicator virtual text |
-| `LoomPromptBorder` | `FloatBorder` | Border of the floating prompt window |
-| `LoomPromptTitle` | `Title` | Title of the floating prompt window |
+| `LoomPromptBorder` | `FloatBorder` | Border of the floating prompt and picker windows |
+| `LoomPromptTitle` | `Title` | Title of the floating prompt and picker windows |
+| `LoomActiveModel` | `DiagnosticOk` | Active model line in the floating `:LoomModels` picker |
+| `LoomActiveBadge` | `DiagnosticOk` | Active badge (`[active]`) in the floating `:LoomModels` picker |
+| `LoomPickerFilter` | `Search` | Matched filter substring in the floating `:LoomModels` picker |
 
 ---
 

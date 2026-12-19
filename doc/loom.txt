@@ -200,9 +200,12 @@ Local Ollama~
 
                                                                  *:LoomModels*
 :LoomModels [role]
-    Fetch available models from the active provider and open `vim.ui.select`
-    to switch models live. `[role]` may be `chat` (default), `completion`, or
-    `all`.
+    Fetch available models from the active provider and open the interactive
+    floating model picker to switch models live. The currently active model
+    is highlighted (`LoomActiveModel`) and focused automatically. Supports
+    `j`/`k` navigation, `/` or `f` case-insensitive filtering, `c`/`<BS>` to
+    clear the filter, `<CR>` to select, and `q`/`<Esc>` to cancel. `[role]`
+    may be `chat` (default), `completion`, or `all`.
 
                                                                  *:LoomStatus*
 :LoomStatus
@@ -284,6 +287,16 @@ Floating Prompt Window~
     `<Up>` / `<Down>` n      Cycle prompt history
     `<C-p>` / `<C-n>` i      Cycle prompt history
 
+Floating Model Picker (:LoomModels)~
+    Key               Mode   Action
+    --------------------------------------------------------------------------
+    `j` / `k`         n      Move selection down / up (`<Down>` / `<Up>`)
+    `/` / `f`         n      Filter models (case-insensitive substring)
+    `c` / `<BS>`      n      Clear filter and focus active model
+    `<CR>`            n      Select model under cursor
+    `<Esc>`           n      Clear active filter, or close picker
+    `q` / `<C-c>`     n      Cancel and close picker
+
 Agent Chat Sidebar~
     Key               Mode   Scope          Action
     --------------------------------------------------------------------------
@@ -341,8 +354,11 @@ All highlight groups are registered with `default = true` and refreshed on the
     `LoomDiffAdd`       DiffAdd        Added/modified lines in diff review
     `LoomDiffDelete`    DiffDelete     Deleted original lines (virtual lines)
     `LoomStatus`        StatusLine     Inline streaming/review status text
-    `LoomPromptBorder`  FloatBorder    Floating prompt window border
-    `LoomPromptTitle`   Title          Floating prompt window title
+    `LoomPromptBorder`  FloatBorder    Floating prompt and picker border
+    `LoomPromptTitle`   Title          Floating prompt and picker title
+    `LoomActiveModel`   DiagnosticOk   Active model line in `:LoomModels`
+    `LoomActiveBadge`   DiagnosticOk   Active model badge in `:LoomModels`
+    `LoomPickerFilter`  Search         Matched filter text in `:LoomModels`
 
 ==============================================================================
 8. STATUSLINE INTEGRATION                                    *loom-statusline*

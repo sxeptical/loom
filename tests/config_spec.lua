@@ -278,6 +278,9 @@ describe("loom.config", function()
       assert_eq(vim.api.nvim_get_hl(0, { name = "LoomDiffAdd" }).link, "DiffAdd")
       assert_eq(vim.api.nvim_get_hl(0, { name = "LoomDiffDelete" }).link, "DiffDelete")
       assert_eq(vim.api.nvim_get_hl(0, { name = "LoomStatus" }).link, "StatusLine")
+      assert_eq(vim.api.nvim_get_hl(0, { name = "LoomActiveModel" }).link, "DiagnosticOk")
+      assert_eq(vim.api.nvim_get_hl(0, { name = "LoomActiveBadge" }).link, "DiagnosticOk")
+      assert_eq(vim.api.nvim_get_hl(0, { name = "LoomPickerFilter" }).link, "Search")
 
       local cmds = vim.api.nvim_get_commands({})
       assert_truthy(cmds.LoomStatus)
@@ -296,21 +299,31 @@ describe("loom.config", function()
       assert_match(status_str, "kimi%-k3")
       assert_match(status_str, "configured")
 
-      -- Test select_model() end-to-end with mocked http._transport and vim.ui.select
-      local orig_select = vim.ui.select
+      -- Test select_model() end-to-end with mocked http._transport and floating picker
+      local picker = require("loom.ui.picker")
       http._transport = {
         request_json = function(opts)
           opts.on_done({ data = { { id = "model-a" }, { id = "model-b" } } }, 200)
           return { cancel = function() end, is_cancelled = function() return false end }
         end,
       }
-      vim.ui.select = function(items, _opts, on_choice)
-        assert_eq(items, { "model-a", "model-b" })
-        on_choice("model-b")
-      end
 
-      local ok_sel, sel_err = pcall(loom.select_model, "completion")
-      vim.ui.select = orig_select
+      local ok_sel, sel_err = pcall(function()
+        loom.select_model("completion")
+        local handle = picker.get_active()
+        assert_truthy(handle, "expected floating model picker to open")
+        local items = handle.get_items()
+        assert_eq(#items, 2)
+        assert_eq(items[1].id, "model-a")
+        assert_eq(items[2].id, "model-b")
+        vim.api.nvim_win_set_cursor(handle.win, { 2, 0 })
+        assert_eq(handle.select(), true)
+      end)
+
+      local leftover = picker.get_active()
+      if leftover then
+        leftover.close()
+      end
       vim.notify = orig_notify
       http._transport = nil
 

@@ -23,6 +23,9 @@ local function apply_highlights()
   vim.api.nvim_set_hl(0, "LoomStatus", { link = "StatusLine", default = true })
   vim.api.nvim_set_hl(0, "LoomPromptBorder", { link = "FloatBorder", default = true })
   vim.api.nvim_set_hl(0, "LoomPromptTitle", { link = "Title", default = true })
+  vim.api.nvim_set_hl(0, "LoomActiveModel", { link = "DiagnosticOk", default = true })
+  vim.api.nvim_set_hl(0, "LoomActiveBadge", { link = "DiagnosticOk", default = true })
+  vim.api.nvim_set_hl(0, "LoomPickerFilter", { link = "Search", default = true })
 end
 
 function M._setup_highlights()
@@ -137,7 +140,7 @@ function M.show_status()
   return summary
 end
 
---- Fetch models for the active provider and prompt the user to select one.
+--- Fetch models for the active provider and open the floating model picker.
 ---@param role string|nil "chat" | "completion" | "all"
 function M.select_model(role)
   local target_role = (type(role) == "string" and role ~= "") and role or "chat"
@@ -151,12 +154,67 @@ function M.select_model(role)
       end
 
       local provider = config.get_provider()
-      local prompt = string.format(
-        "Loom model (%s / %s):",
+      local chat_model = provider and provider.model or nil
+      local completion_model = provider and provider.completion_model or nil
+
+      local active_id
+      if target_role == "completion" then
+        active_id = completion_model
+      elseif target_role == "all" then
+        active_id = chat_model or completion_model
+      else
+        active_id = chat_model
+      end
+
+      local items = {}
+      for _, model_id in ipairs(models) do
+        local is_active = false
+        local badge = nil
+        if target_role == "completion" then
+          if model_id == completion_model then
+            is_active = true
+            badge = "[active]"
+          elseif chat_model and model_id == chat_model then
+            badge = "[chat]"
+          end
+        elseif target_role == "all" then
+          if chat_model and completion_model and chat_model == completion_model and model_id == chat_model then
+            is_active = true
+            badge = "[active]"
+          elseif chat_model and model_id == chat_model then
+            is_active = true
+            badge = "[chat]"
+          elseif completion_model and model_id == completion_model then
+            is_active = true
+            badge = "[completion]"
+          end
+        else
+          if model_id == chat_model then
+            is_active = true
+            badge = "[active]"
+          elseif completion_model and model_id == completion_model then
+            badge = "[completion]"
+          end
+        end
+
+        items[#items + 1] = {
+          id = model_id,
+          label = model_id,
+          active = is_active,
+          badge = badge,
+        }
+      end
+
+      local title = string.format(
+        "Loom Models (%s · %s)",
         provider and provider.name or "default",
         target_role
       )
-      vim.ui.select(models, { prompt = prompt }, function(choice)
+      local picker = require("loom.ui.picker")
+      picker.open(items, {
+        title = title,
+        active_id = active_id,
+      }, function(choice)
         if not choice then
           return
         end
