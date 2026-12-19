@@ -321,7 +321,7 @@ function M.open_prompt(opts)
     return nil
   end
   if not vim.bo[bufnr].modifiable then
-    vim.notify("loom.nvim: buffer is not modifiable", vim.log.levels.WARN)
+    vim.notify("loom: buffer is not modifiable", vim.log.levels.WARN)
     return nil
   end
 
@@ -375,17 +375,17 @@ function M.run(opts)
   opts = opts or {}
   local bufnr = normalize_bufnr(opts.bufnr)
   if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
-    vim.notify("loom.nvim: invalid buffer for inline edit", vim.log.levels.ERROR)
+    vim.notify("loom: invalid buffer for inline edit", vim.log.levels.ERROR)
     return nil
   end
   if not vim.bo[bufnr].modifiable then
-    vim.notify("loom.nvim: buffer is not modifiable", vim.log.levels.WARN)
+    vim.notify("loom: buffer is not modifiable", vim.log.levels.WARN)
     return nil
   end
 
   local prompt = type(opts.prompt) == "string" and vim.trim(opts.prompt) or ""
   if prompt == "" then
-    vim.notify("loom.nvim: inline edit prompt cannot be empty", vim.log.levels.WARN)
+    vim.notify("loom: inline edit prompt cannot be empty", vim.log.levels.WARN)
     return nil
   end
 
@@ -502,7 +502,7 @@ function M.run(opts)
         end
 
         local msg = type(err) == "table" and (err.message or vim.inspect(err)) or tostring(err)
-        vim.notify("loom.nvim: inline edit failed: " .. tostring(msg), vim.log.levels.ERROR)
+        vim.notify("loom: inline edit failed: " .. tostring(msg), vim.log.levels.ERROR)
       end)
     end,
   })
@@ -543,7 +543,7 @@ function M.refine(bufnr, opts)
 
   local session = diff.get_session(bufnr)
   if not session then
-    vim.notify("loom.nvim: no active inline edit to refine", vim.log.levels.WARN)
+    vim.notify("loom: no active inline edit to refine", vim.log.levels.WARN)
     return nil
   end
 

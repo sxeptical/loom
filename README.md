@@ -1,4 +1,4 @@
-# loom.nvim
+# loom
 
 Zero-dependency, pure-Lua AI coding assistant for Neovim (`>= 0.10`), bringing three complementary workflows directly into your buffers without external plugins or background servers:
 
@@ -20,7 +20,7 @@ Preconfigured out of the box for **OpenCode Go** (`kimi-k3` + `glm-5.3-flash`), 
 
 ## Quickstart with OpenCode Go
 
-`loom.nvim` defaults to **OpenCode Go** (`https://opencode.ai/inference/go/openai/v1`), using `kimi-k3` for edits/agent chat and `glm-5.3-flash` for low-latency inline ghost completions.
+`loom` defaults to **OpenCode Go** (`https://opencode.ai/inference/go/openai/v1`), using `kimi-k3` for edits/agent chat and `glm-5.3-flash` for low-latency inline ghost completions.
 
 1. Export your OpenCode API key:
 
@@ -28,10 +28,10 @@ Preconfigured out of the box for **OpenCode Go** (`kimi-k3` + `glm-5.3-flash`), 
 export OPENCODE_API_KEY="your-opencode-api-key"
 ```
 
-2. Try `loom.nvim` immediately without touching your existing Neovim config using the bundled standalone init script:
+2. Try `loom` immediately without touching your existing Neovim config using the bundled standalone init script:
 
 ```sh
-cd /Users/steventok/documents/code/lua/loom.nvim
+cd /Users/steventok/documents/code/lua/loom
 nvim -u scripts/minimal_init.lua README.md
 ```
 
@@ -52,7 +52,7 @@ Standard GitHub spec:
 
 ```lua
 {
-  "your-org/loom.nvim",
+  "your-org/loom",
   event = "VeryLazy",
   opts = {
     -- Defaults to OpenCode Go (OPENCODE_API_KEY).
@@ -65,8 +65,8 @@ Local checkout (for immediate testing):
 
 ```lua
 {
-  dir = "/Users/steventok/documents/code/lua/loom.nvim",
-  name = "loom.nvim",
+  dir = "/Users/steventok/documents/code/lua/loom",
+  name = "loom",
   event = "VeryLazy",
   opts = {},
 }
@@ -76,7 +76,7 @@ Local checkout (for immediate testing):
 
 ```lua
 vim.pack.add({
-  "https://github.com/your-org/loom.nvim",
+  "https://github.com/your-org/loom",
 })
 
 require("loom").setup({})

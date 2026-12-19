@@ -15,9 +15,8 @@ CONTENTS                                                       *loom-contents*
 ==============================================================================
 1. INTRODUCTION                                                   *loom-intro*
 
-loom.nvim is a pure-Lua, zero-dependency AI coding assistant for Neovim
->= 0.10 (requiring only `curl` in `PATH`, with optional `rg` for faster agent
-grep).
+loom is a pure-Lua, zero-dependency AI coding assistant for Neovim >= 0.10
+(requiring only `curl` in `PATH`, with optional `rg` for faster agent grep).
 
 It provides three integrated workflows:
   1. Inline Ghost Text: debounced fill-in-the-middle completions displayed as
@@ -101,7 +100,7 @@ inherit the defaults shown below:
     })
 <
 
-To test loom.nvim without modifying your personal configuration, launch Neovim
+To test loom without modifying your personal configuration, launch Neovim
 with the bundled standalone init script:
 >sh
     export OPENCODE_API_KEY="your-key"

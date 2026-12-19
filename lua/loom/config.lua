@@ -66,7 +66,7 @@ M.defaults = {
 
 local state = vim.deepcopy(M.defaults)
 
---- Configure loom.nvim by deep-merging user options onto defaults.
+--- Configure loom by deep-merging user options onto defaults.
 ---@param opts table|nil
 ---@return table
 function M.setup(opts)
@@ -88,7 +88,7 @@ function M.get_provider(name)
   local provider_name = name or state.provider
   local raw = state.providers and state.providers[provider_name]
   if type(raw) ~= "table" then
-    return nil, string.format("loom.nvim: unknown provider %q", tostring(provider_name))
+    return nil, string.format("loom: unknown provider %q", tostring(provider_name))
   end
 
   local resolved = vim.deepcopy(raw)
@@ -133,13 +133,13 @@ end
 ---@return boolean, string|nil
 function M.set_model(model, role, provider_name)
   if type(model) ~= "string" or model == "" then
-    return false, "loom.nvim: model must be a non-empty string"
+    return false, "loom: model must be a non-empty string"
   end
 
   local pname = provider_name or state.provider
   local provider = state.providers and state.providers[pname]
   if type(provider) ~= "table" then
-    return false, string.format("loom.nvim: unknown provider %q", tostring(pname))
+    return false, string.format("loom: unknown provider %q", tostring(pname))
   end
 
   if role == "completion" then

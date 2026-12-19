@@ -502,7 +502,7 @@ function M.send(prompt)
 
   local session = loop.default()
   if session.status() ~= "idle" then
-    vim.notify("loom.nvim: agent is already running", vim.log.levels.WARN)
+    vim.notify("loom: agent is already running", vim.log.levels.WARN)
     return false
   end
 

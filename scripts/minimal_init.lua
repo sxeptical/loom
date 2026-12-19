@@ -1,4 +1,4 @@
--- Standalone minimal Neovim init for trying loom.nvim without touching your config.
+-- Standalone minimal Neovim init for trying loom without touching your config.
 -- Usage:
 --   export OPENCODE_API_KEY="your-key"
 --   nvim -u scripts/minimal_init.lua [file]
@@ -27,7 +27,7 @@ if #vim.api.nvim_list_uis() > 0 then
     local status = require("loom").status()
     vim.notify(
       table.concat({
-        "loom.nvim ready (" .. status .. ")",
+        "loom ready (" .. status .. ")",
         "Tips: :LoomStatus | :LoomModels | <leader>ae inline edit | <leader>ac agent chat | <Tab> accept ghost",
       }, "\n"),
       vim.log.levels.INFO

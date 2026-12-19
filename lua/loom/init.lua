@@ -96,7 +96,7 @@ end
 function M.show_status()
   local provider, err = config.get_provider()
   if not provider then
-    local msg = err or "loom.nvim: no active provider configured"
+    local msg = err or "loom: no active provider configured"
     vim.notify(msg, vim.log.levels.ERROR)
     return msg
   end
@@ -111,7 +111,7 @@ function M.show_status()
   end
 
   local lines = {
-    "loom.nvim status:",
+    "loom status:",
     string.format("  provider:         %s (adapter: %s)", provider.name, tostring(provider.adapter)),
     string.format("  model:            %s", tostring(provider.model)),
     string.format("  completion_model: %s", tostring(provider.completion_model)),
@@ -135,7 +135,7 @@ function M.select_model(role)
   providers.list_models({}, {
     on_done = function(models)
       if type(models) ~= "table" or #models == 0 then
-        vim.notify("loom.nvim: no models returned by provider", vim.log.levels.WARN)
+        vim.notify("loom: no models returned by provider", vim.log.levels.WARN)
         return
       end
 
@@ -151,18 +151,18 @@ function M.select_model(role)
         end
         local ok, set_err = config.set_model(choice, target_role)
         if not ok then
-          vim.notify(set_err or "loom.nvim: failed to set model", vim.log.levels.ERROR)
+          vim.notify(set_err or "loom: failed to set model", vim.log.levels.ERROR)
           return
         end
         vim.notify(
-          string.format("loom.nvim: set %s model to %s", target_role, choice),
+          string.format("loom: set %s model to %s", target_role, choice),
           vim.log.levels.INFO
         )
       end)
     end,
     on_error = function(err)
       local msg = type(err) == "table" and err.message or tostring(err)
-      vim.notify("loom.nvim: failed to list models: " .. msg, vim.log.levels.ERROR)
+      vim.notify("loom: failed to list models: " .. msg, vim.log.levels.ERROR)
     end,
   })
 end
@@ -171,7 +171,7 @@ function M._register_commands()
   vim.api.nvim_create_user_command("LoomStatus", function()
     M.show_status()
   end, {
-    desc = "Show loom.nvim provider and configuration status",
+    desc = "Show loom provider and configuration status",
     force = true,
   })
 
@@ -183,7 +183,7 @@ function M._register_commands()
     complete = function()
       return { "chat", "completion", "all" }
     end,
-    desc = "List and select an active model for loom.nvim",
+    desc = "List and select an active model for loom",
     force = true,
   })
 
@@ -191,7 +191,7 @@ function M._register_commands()
     local ghost = require("loom.ghost")
     local enabled = ghost.toggle()
     vim.notify(
-      "loom.nvim: ghost text " .. (enabled and "enabled" or "disabled"),
+      "loom: ghost text " .. (enabled and "enabled" or "disabled"),
       vim.log.levels.INFO
     )
   end, {
@@ -260,26 +260,26 @@ function M._register_commands()
     end
   end, {
     nargs = "*",
-    desc = "Toggle loom.nvim agent chat sidebar or send a prompt",
+    desc = "Toggle loom agent chat sidebar or send a prompt",
     force = true,
   })
 
   vim.api.nvim_create_user_command("LoomChatReset", function()
     require("loom.agent.ui").reset()
   end, {
-    desc = "Reset the loom.nvim agent chat session and transcript",
+    desc = "Reset the loom agent chat session and transcript",
     force = true,
   })
 
   vim.api.nvim_create_user_command("LoomChatStop", function()
     require("loom.agent.ui").stop()
   end, {
-    desc = "Stop the active loom.nvim agent generation",
+    desc = "Stop the active loom agent generation",
     force = true,
   })
 end
 
---- Initialize loom.nvim with optional user configuration overrides.
+--- Initialize loom with optional user configuration overrides.
 ---@param opts table|nil
 ---@return table
 function M.setup(opts)

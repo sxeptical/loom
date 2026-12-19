@@ -1,4 +1,4 @@
--- Zero-dependency headless Neovim test runner for loom.nvim
+-- Zero-dependency headless Neovim test runner for loom
 -- Usage: nvim --headless -u NONE -l tests/run.lua [spec_files...]
 
 local function script_dir()
