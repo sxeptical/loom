@@ -1,0 +1,447 @@
+local http = require("loom.http")
+local config = require("loom.config")
+
+describe("loom.http", function()
+  after_each(function()
+    http._transport = nil
+    config.setup(nil)
+  end)
+
+  describe("create_sse_parser", function()
+    it("parses standard LF and CRLF events", function()
+      local events = {}
+      local parser = http.create_sse_parser(function(ev)
+        table.insert(events, ev)
+      end)
+
+      parser.feed("data: hello\n\n")
+      parser.feed("event: message\r\ndata: world\r\n\r\n")
+      parser.finish()
+
+      assert_eq(events, {
+        { event = nil, data = "hello" },
+        { event = "message", data = "world" },
+      })
+    end)
+
+    it("handles chunks split across \\r\\n boundaries and single-byte feeds", function()
+      local events = {}
+      local parser = http.create_sse_parser(function(ev)
+        table.insert(events, ev)
+      end)
+
+      -- Split right between \r and \n, and across \r\n\r\n
+      parser.feed("event: delta\r")
+      parser.feed("\ndata: part1\r")
+      parser.feed("\n\r")
+      parser.feed("\ndata: [DONE]\r\n\r\n")
+      parser.finish()
+
+      assert_eq(events, {
+        { event = "delta", data = "part1" },
+        { event = nil, data = "[DONE]" },
+      })
+
+      -- Feed byte-by-byte
+      local byte_events = {}
+      local p2 = http.create_sse_parser(function(ev)
+        table.insert(byte_events, ev)
+      end)
+      local payload = "event: ping\r\ndata: line1\r\ndata: line2\r\n\r\ndata: [DONE]\n\n"
+      for i = 1, #payload do
+        p2.feed(payload:sub(i, i))
+      end
+      p2.finish()
+
+      assert_eq(byte_events, {
+        { event = "ping", data = "line1\nline2" },
+        { event = nil, data = "[DONE]" },
+      })
+    end)
+
+    it("reassembles multi-byte UTF-8 sequences and partial lines split across chunks", function()
+      local events = {}
+      local parser = http.create_sse_parser(function(ev)
+        table.insert(events, ev)
+      end)
+
+      local full = "data: 日本語🚀test\n\n"
+      -- Split inside the UTF-8 byte sequence of '日' (3 bytes) and '🚀' (4 bytes)
+      parser.feed(full:sub(1, 8))
+      parser.feed(full:sub(9, 14))
+      parser.feed(full:sub(15, 17))
+      parser.feed(full:sub(18))
+      parser.finish()
+
+      assert_eq(events, {
+        { event = nil, data = "日本語🚀test" },
+      })
+    end)
+
+    it("strips UTF-8 BOM even when split across chunks", function()
+      local events = {}
+      local parser = http.create_sse_parser(function(ev)
+        table.insert(events, ev)
+      end)
+
+      parser.feed("\239")
+      parser.feed("\187")
+      parser.feed("\191data: after-bom\n\n")
+      parser.finish()
+
+      assert_eq(events, {
+        { event = nil, data = "after-bom" },
+      })
+    end)
+
+    it("joins multi-line data fields, preserves extra spaces, and ignores comments", function()
+      local events = {}
+      local parser = http.create_sse_parser(function(ev)
+        table.insert(events, ev)
+      end)
+
+      parser.feed(": keep-alive comment\n")
+      parser.feed("data: first\n")
+      parser.feed(": mid-event comment\n")
+      parser.feed("data:  indented\n")
+      parser.feed("data:\n")
+      parser.feed("data:no-space\n")
+      parser.feed("\n")
+      -- Event line with no data must not dispatch and must not leak to next event
+      parser.feed("event: orphan\n\n")
+      parser.feed("data: clean\n\n")
+      parser.finish()
+
+      assert_eq(events, {
+        { event = nil, data = "first\n indented\n\nno-space" },
+        { event = nil, data = "clean" },
+      })
+    end)
+
+    it("flushes trailing event without terminating blank line on finish()", function()
+      local events = {}
+      local parser = http.create_sse_parser(function(ev)
+        table.insert(events, ev)
+      end)
+
+      parser.feed("event: final\ndata: trailing-without-newline")
+      assert_eq(#events, 0)
+      parser.finish()
+
+      assert_eq(events, {
+        { event = "final", data = "trailing-without-newline" },
+      })
+    end)
+  end)
+
+  describe("stream_request", function()
+    it("passes curl flags, headers, and stdin JSON body, and streams SSE chunks", function()
+      local captured_cmd, captured_opts
+      http._transport = function(cmd, sys_opts, on_exit)
+        captured_cmd = cmd
+        captured_opts = sys_opts
+        sys_opts.stdout(nil, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"a\":1}\r")
+        sys_opts.stdout(nil, "\n\r\ndata: [DONE]\n\n")
+        sys_opts.stdout(nil, nil)
+        on_exit({ code = 0 })
+        return { kill = function() end }
+      end
+
+      local sse_events = {}
+      local done_res = nil
+      local err_res = nil
+
+      local handle = http.stream_request({
+        url = "https://example.test/v1/chat/completions",
+        headers = { Authorization = "Bearer secret" },
+        body = { model = "kimi-k3", stream = true },
+        timeout_ms = 12300,
+        on_sse = function(ev)
+          table.insert(sse_events, ev)
+        end,
+        on_done = function(res)
+          done_res = res
+        end,
+        on_error = function(err)
+          err_res = err
+        end,
+      })
+
+      assert_truthy(handle and type(handle.cancel) == "function")
+      assert_eq(handle.is_cancelled(), false)
+      flush_scheduled()
+
+      assert_nil(err_res)
+      assert_eq(sse_events, {
+        { event = nil, data = '{"a":1}' },
+        { event = nil, data = "[DONE]" },
+      })
+      assert_eq(done_res.status, 200)
+      assert_eq(done_res.headers["content-type"], "text/event-stream")
+
+      -- Verify curl command and stdin JSON payload
+      local cmd_str = table.concat(captured_cmd, " ")
+      assert_match(cmd_str, "^curl %-sS %-N %-%-no%-buffer %-i")
+      assert_match(cmd_str, "%-%-max%-time 13")
+      assert_match(cmd_str, "%-d @%-")
+      assert_match(cmd_str, "https://example%.test/v1/chat/completions$")
+      assert_eq(captured_opts.text, false)
+      local decoded_stdin = vim.json.decode(captured_opts.stdin)
+      assert_eq(decoded_stdin, { model = "kimi-k3", stream = true })
+    end)
+
+    it("skips 100 Continue and proxy 200 Connection established header blocks even when split across chunks", function()
+      http._transport = function(_cmd, sys_opts, on_exit)
+        sys_opts.stdout(nil, "HTTP/1.1 200 Connection established\r\n\r")
+        sys_opts.stdout(nil, "\nHTTP/1.1 100 Continue\r\n\r\nHTTP/2 200\r\n")
+        sys_opts.stdout(nil, "content-type: text/event-stream\r\n\r\ndata: hello\n\n")
+        on_exit({ code = 0 })
+        return { kill = function() end }
+      end
+
+      local sse_events = {}
+      local done_res = nil
+      local err_res = nil
+
+      http.stream_request({
+        url = "https://example.test/stream",
+        body = { ok = true },
+        on_sse = function(ev)
+          table.insert(sse_events, ev)
+        end,
+        on_done = function(res)
+          done_res = res
+        end,
+        on_error = function(err)
+          err_res = err
+        end,
+      })
+
+      flush_scheduled()
+      assert_nil(err_res)
+      assert_eq(done_res.status, 200)
+      assert_eq(sse_events, { { event = nil, data = "hello" } })
+    end)
+
+    it("collects full error body on 4xx and 5xx responses and invokes on_error", function()
+      for _, status_code in ipairs({ 401, 429, 500, 503 }) do
+        http._transport = function(_cmd, sys_opts, on_exit)
+          sys_opts.stdout(
+            nil,
+            string.format("HTTP/1.1 %d Error\r\nX-Req-Id: abc\r\n\r\n{\"error\":", status_code)
+          )
+          sys_opts.stdout(nil, "\"boom\"}")
+          on_exit({ code = 0 })
+          return { kill = function() end }
+        end
+
+        local sse_called = false
+        local done_called = false
+        local err_res = nil
+
+        http.stream_request({
+          url = "https://example.test/stream",
+          on_sse = function()
+            sse_called = true
+          end,
+          on_done = function()
+            done_called = true
+          end,
+          on_error = function(err)
+            err_res = err
+          end,
+        })
+
+        flush_scheduled()
+        assert_eq(sse_called, false)
+        assert_eq(done_called, false)
+        assert_truthy(err_res)
+        assert_eq(err_res.status, status_code)
+        assert_eq(err_res.message, '{"error":"boom"}')
+        assert_eq(err_res.headers["x-req-id"], "abc")
+      end
+    end)
+
+    it("reports curl transport errors when exit code is non-zero or headers are missing", function()
+      http._transport = function(_cmd, sys_opts, on_exit)
+        sys_opts.stderr(nil, "curl: (7) Failed to connect\n")
+        on_exit({ code = 7 })
+        return { kill = function() end }
+      end
+
+      local err_res = nil
+      http.stream_request({
+        url = "https://example.test/stream",
+        on_error = function(err)
+          err_res = err
+        end,
+      })
+      flush_scheduled()
+      assert_truthy(err_res)
+      assert_eq(err_res.status, 0)
+      assert_eq(err_res.code, 7)
+      assert_match(err_res.message, "Failed to connect")
+    end)
+
+    it("suppresses queued and late callbacks once cancel() is called and kills process", function()
+      local killed_signal = nil
+      local saved_stdout, saved_on_exit
+
+      http._transport = function(_cmd, sys_opts, on_exit)
+        saved_stdout = sys_opts.stdout
+        saved_on_exit = on_exit
+        -- Queue an event immediately before cancel() runs
+        sys_opts.stdout(nil, "HTTP/1.1 200 OK\r\n\r\ndata: queued-before-cancel\n\n")
+        return {
+          kill = function(_, sig)
+            killed_signal = sig
+          end,
+        }
+      end
+
+      local sse_count = 0
+      local done_called = false
+      local err_called = false
+
+      local handle = http.stream_request({
+        url = "https://example.test/stream",
+        on_sse = function()
+          sse_count = sse_count + 1
+        end,
+        on_done = function()
+          done_called = true
+        end,
+        on_error = function()
+          err_called = true
+        end,
+      })
+
+      handle.cancel()
+      assert_eq(handle.is_cancelled(), true)
+      assert_eq(killed_signal, 15)
+
+      -- Late stdout & on_exit after cancel must be ignored
+      saved_stdout(nil, "data: late-after-cancel\n\n")
+      saved_on_exit({ code = 0 })
+
+      flush_scheduled()
+      assert_eq(sse_count, 0)
+      assert_eq(done_called, false)
+      assert_eq(err_called, false)
+    end)
+
+    it("suppresses remaining queued events if cancel() is called from inside on_sse", function()
+      http._transport = function(_cmd, sys_opts, on_exit)
+        sys_opts.stdout(nil, "HTTP/1.1 200 OK\r\n\r\ndata: first\n\ndata: second\n\n")
+        on_exit({ code = 0 })
+        return { kill = function() end }
+      end
+
+      local seen = {}
+      local done_called = false
+      local handle
+      handle = http.stream_request({
+        url = "https://example.test/stream",
+        on_sse = function(ev)
+          table.insert(seen, ev.data)
+          handle.cancel()
+        end,
+        on_done = function()
+          done_called = true
+        end,
+      })
+
+      flush_scheduled()
+      assert_eq(seen, { "first" })
+      assert_eq(done_called, false)
+    end)
+  end)
+
+  describe("request_json", function()
+    it("decodes JSON response after 100 Continue and passes status", function()
+      http._transport = function(_cmd, sys_opts, on_exit)
+        sys_opts.stdout(nil, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n")
+        sys_opts.stdout(nil, '{"data":[{"id":"m1"},{"id":"m2"}]}')
+        on_exit({ code = 0 })
+        return { kill = function() end }
+      end
+
+      local decoded_res, status_res, err_res
+      http.request_json({
+        url = "https://example.test/models",
+        on_done = function(decoded, status)
+          decoded_res = decoded
+          status_res = status
+        end,
+        on_error = function(err)
+          err_res = err
+        end,
+      })
+
+      flush_scheduled()
+      assert_nil(err_res)
+      assert_eq(status_res, 200)
+      assert_eq(decoded_res, { data = { { id = "m1" }, { id = "m2" } } })
+    end)
+
+    it("reports HTTP 4xx/5xx errors and JSON decode errors", function()
+      http._transport = function(_cmd, sys_opts, on_exit)
+        sys_opts.stdout(nil, "HTTP/1.1 403 Forbidden\r\n\r\ninvalid key")
+        on_exit({ code = 0 })
+        return { kill = function() end }
+      end
+
+      local err1
+      http.request_json({
+        url = "https://example.test/models",
+        on_error = function(err)
+          err1 = err
+        end,
+      })
+      flush_scheduled()
+      assert_eq(err1.status, 403)
+      assert_eq(err1.message, "invalid key")
+
+      http._transport = function(_cmd, sys_opts, on_exit)
+        sys_opts.stdout(nil, "HTTP/1.1 200 OK\r\n\r\nnot-json{")
+        on_exit({ code = 0 })
+        return { kill = function() end }
+      end
+
+      local err2
+      http.request_json({
+        url = "https://example.test/models",
+        on_error = function(err)
+          err2 = err
+        end,
+      })
+      flush_scheduled()
+      assert_eq(err2.status, 200)
+      assert_match(err2.message, "JSON%-decode")
+    end)
+
+    it("suppresses callbacks on cancel()", function()
+      local saved_exit
+      http._transport = function(_cmd, sys_opts, on_exit)
+        sys_opts.stdout(nil, 'HTTP/1.1 200 OK\r\n\r\n{"ok":true}')
+        saved_exit = on_exit
+        return { kill = function() end }
+      end
+
+      local called = false
+      local handle = http.request_json({
+        url = "https://example.test/models",
+        on_done = function()
+          called = true
+        end,
+        on_error = function()
+          called = true
+        end,
+      })
+      handle.cancel()
+      saved_exit({ code = 0 })
+      flush_scheduled()
+      assert_eq(called, false)
+    end)
+  end)
+end)

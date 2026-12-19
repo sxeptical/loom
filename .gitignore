@@ -1,0 +1,8 @@
+.DS_Store
+*.swp
+*.swo
+*~
+doc/tags
+.luarc.json.local
+nvim.log
+
