@@ -995,5 +995,168 @@ describe("loom.providers", function()
       assert_match(last.msg, ":LoomAuth")
       assert_falsy(last.msg:find(secret, 1, true))
     end)
+
+    it("injects x-opencode-session, x-opencode-request, and x-opencode-client for opencode_go and opencode.ai URLs", function()
+      vim.env.OPENCODE_API_KEY = "og-session-key"
+
+      local id1 = providers.new_session_id()
+      local id2 = providers.new_session_id("chat")
+      assert_match(id1, "^loom_%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x$")
+      assert_match(id2, "^chat_%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x$")
+      assert_truthy(id1 ~= id2)
+
+      local captured = {}
+      http._transport = {
+        stream_request = function(opts)
+          table.insert(captured, opts)
+          opts.on_sse({ data = '{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}' })
+          opts.on_sse({ data = "[DONE]" })
+          opts.on_done({ status = 200 })
+          return { cancel = function() end, is_cancelled = function() return false end }
+        end,
+      }
+
+      -- 1. Explicit req.session_id on opencode_go
+      providers.stream({
+        session_id = "chat_explicit_123",
+        messages = { { role = "user", content = "hello" } },
+      }, {})
+
+      -- 2. Auto-generated fallback session ID when req.session_id is omitted (stable across calls)
+      providers.stream({
+        messages = { { role = "user", content = "fallback 1" } },
+      }, {})
+      providers.stream({
+        messages = { { role = "user", content = "fallback 2" } },
+      }, {})
+
+      assert_eq(#captured, 3)
+      assert_eq(captured[1].headers["x-opencode-session"], "chat_explicit_123")
+      assert_eq(captured[1].headers["x-opencode-client"], "loom")
+      assert_match(captured[1].headers["x-opencode-request"], "^req_%x+$")
+
+      assert_match(captured[2].headers["x-opencode-session"], "^loom_%x+$")
+      assert_eq(captured[2].headers["x-opencode-session"], captured[3].headers["x-opencode-session"])
+      assert_eq(captured[2].headers["x-opencode-client"], "loom")
+      assert_match(captured[2].headers["x-opencode-request"], "^req_%x+$")
+      assert_match(captured[3].headers["x-opencode-request"], "^req_%x+$")
+      assert_truthy(captured[1].headers["x-opencode-request"] ~= captured[2].headers["x-opencode-request"])
+      assert_truthy(captured[2].headers["x-opencode-request"] ~= captured[3].headers["x-opencode-request"])
+
+      -- 3. Custom provider pointing to a *.opencode.ai URL also gets headers
+      config.setup({
+        provider = "custom_oc",
+        auth_file = isolated_auth_file,
+        opencode_auth_file = isolated_opencode_file,
+        providers = {
+          custom_oc = {
+            adapter = "openai",
+            base_url = "https://api.opencode.ai/v1",
+            api_key = "custom-oc-key",
+            model = "kimi-k3",
+          },
+        },
+      })
+      providers.stream({
+        session_id = "sub_sess_1",
+        messages = { { role = "user", content = "subdomain" } },
+      }, {})
+      assert_eq(captured[4].headers["x-opencode-session"], "sub_sess_1")
+      assert_eq(captured[4].headers["x-opencode-client"], "loom")
+      assert_match(captured[4].headers["x-opencode-request"], "^req_%x+$")
+
+      -- 4. Respects user cfg.headers["x-opencode-session"] (and case-insensitive) override
+      config.setup({
+        provider = "opencode_go",
+        auth_file = isolated_auth_file,
+        opencode_auth_file = isolated_opencode_file,
+        providers = {
+          opencode_go = {
+            api_key = "og-override-key",
+            headers = {
+              ["x-opencode-session"] = "user_pinned_session",
+              ["X-OpenCode-Client"] = "custom-client",
+            },
+          },
+        },
+      })
+      providers.stream({
+        session_id = "should_not_override",
+        messages = { { role = "user", content = "override" } },
+      }, {})
+      assert_eq(captured[5].headers["x-opencode-session"], "user_pinned_session")
+      assert_eq(captured[5].headers["X-OpenCode-Client"], "custom-client")
+      assert_nil(captured[5].headers["x-opencode-client"])
+      assert_match(captured[5].headers["x-opencode-request"], "^req_%x+$")
+
+      -- Upper-case header key in cfg.headers is also respected without adding a duplicate lowercase key
+      config.setup({
+        provider = "opencode_go",
+        auth_file = isolated_auth_file,
+        opencode_auth_file = isolated_opencode_file,
+        providers = {
+          opencode_go = {
+            api_key = "og-override-key",
+            headers = {
+              ["X-OpenCode-Session"] = "upper_pinned_session",
+            },
+          },
+        },
+      })
+      providers.stream({
+        session_id = "ignored_sid",
+        messages = { { role = "user", content = "upper override" } },
+      }, {})
+      assert_eq(captured[6].headers["X-OpenCode-Session"], "upper_pinned_session")
+      assert_nil(captured[6].headers["x-opencode-session"])
+    end)
+
+    it("does NOT inject x-opencode-* headers for openai, anthropic, gemini, localhost, or lookalike hosts", function()
+      vim.env.OPENAI_API_KEY = "oa-key"
+      vim.env.ANTHROPIC_API_KEY = "ant-key"
+      vim.env.GEMINI_API_KEY = "gem-key"
+
+      config.setup({
+        auth_file = isolated_auth_file,
+        opencode_auth_file = isolated_opencode_file,
+        providers = {
+          local_ollama = {
+            adapter = "openai",
+            base_url = "http://localhost:11434/v1",
+            model = "qwen2.5-coder",
+          },
+          lookalike = {
+            adapter = "openai",
+            base_url = "https://evilopencode.ai/v1",
+            api_key = "fake-key",
+            model = "test-model",
+          },
+        },
+      })
+
+      local captured = {}
+      http._transport = {
+        stream_request = function(opts)
+          table.insert(captured, opts)
+          opts.on_done({ status = 200 })
+          return { cancel = function() end, is_cancelled = function() return false end }
+        end,
+      }
+
+      for _, prov in ipairs({ "openai", "anthropic", "gemini", "local_ollama", "lookalike" }) do
+        providers.stream({
+          provider = prov,
+          session_id = "should_not_send_" .. prov,
+          messages = { { role = "user", content = "hi" } },
+        }, {})
+      end
+
+      assert_eq(#captured, 5)
+      for i, req_opts in ipairs(captured) do
+        for k in pairs(req_opts.headers or {}) do
+          assert_falsy(tostring(k):lower():match("^x%-opencode%-"), "unexpected opencode header on request " .. i .. ": " .. tostring(k))
+        end
+      end
+    end)
   end)
 end)

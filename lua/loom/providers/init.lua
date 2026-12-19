@@ -1,10 +1,79 @@
 local M = {}
 
+local uv = vim.uv or vim.loop
+local default_opencode_session_id = nil
+local fallback_counter = 0
+
 local ADAPTER_MODULES = {
   openai = "loom.providers.openai",
   anthropic = "loom.providers.anthropic",
   gemini = "loom.providers.gemini",
 }
+
+local function random_hex(num_bytes)
+  if uv and type(uv.random) == "function" then
+    local ok, bytes = pcall(uv.random, num_bytes)
+    if ok and type(bytes) == "string" and #bytes == num_bytes then
+      return (bytes:gsub(".", function(c)
+        return string.format("%02x", string.byte(c))
+      end))
+    end
+  end
+
+  fallback_counter = fallback_counter + 1
+  local hr = (uv and type(uv.hrtime) == "function") and uv.hrtime() or (os.time() * 1000000)
+  local parts = {}
+  local state = hr + fallback_counter * 2654435761
+  for i = 1, num_bytes do
+    local b = (math.random(0, 255) + (state % 256)) % 256
+    state = math.floor(state / 16) + i * 37
+    parts[i] = string.format("%02x", b)
+  end
+  return table.concat(parts)
+end
+
+--- Generate a random unique session or request ID (e.g., `loom_<32-hex>`).
+---@param prefix string|nil Optional prefix (defaults to `"loom"`)
+---@return string
+function M.new_session_id(prefix)
+  local pfx = (type(prefix) == "string" and prefix ~= "") and prefix or "loom"
+  return pfx .. "_" .. random_hex(16)
+end
+
+local function is_opencode_request(cfg, url)
+  if type(cfg) == "table" and cfg.name == "opencode_go" then
+    return true
+  end
+  if type(url) ~= "string" or url == "" then
+    return false
+  end
+  local authority = url:match("^https?://([^/?#]+)")
+  if not authority then
+    return false
+  end
+  authority = authority:gsub("^.*@", "")
+  local host = authority:match("^([^:]+)")
+  if not host then
+    return false
+  end
+  host = host:lower()
+  return host == "opencode.ai" or host:match("%.opencode%.ai$") ~= nil
+end
+
+M._is_opencode_request = is_opencode_request
+
+local function set_header_if_missing(headers, name, value)
+  local target = tostring(name):lower()
+  for k, v in pairs(headers) do
+    if tostring(k):lower() == target then
+      if v ~= nil and tostring(v) ~= "" then
+        return
+      end
+      headers[k] = nil
+    end
+  end
+  headers[name] = value
+end
 
 local function noop_handle()
   return {
@@ -195,7 +264,7 @@ function M._normalize_models_response(decoded)
 end
 
 --- Stream a chat/completion/edit request through the resolved LLM provider adapter.
----@param req table { messages, model?, role?, tools?, temperature?, max_tokens?, stop?, provider? }
+---@param req table { messages, model?, role?, tools?, temperature?, max_tokens?, stop?, provider?, session_id? }
 ---@param callbacks table { on_token?, on_reasoning?, on_tool_call?, on_done?, on_error? }
 ---@return table { cancel(), is_cancelled() }
 function M.stream(req, callbacks)
@@ -231,6 +300,19 @@ function M.stream(req, callbacks)
 
   local resolved_req = vim.tbl_extend("force", {}, req, { model = model })
   local built = adapter.build_request(cfg, resolved_req)
+  if is_opencode_request(cfg, built.url) then
+    built.headers = built.headers or {}
+    local session_id = req.session_id
+    if type(session_id) ~= "string" or session_id == "" then
+      if not default_opencode_session_id then
+        default_opencode_session_id = M.new_session_id("loom")
+      end
+      session_id = default_opencode_session_id
+    end
+    set_header_if_missing(built.headers, "x-opencode-session", session_id)
+    set_header_if_missing(built.headers, "x-opencode-request", M.new_session_id("req"))
+    set_header_if_missing(built.headers, "x-opencode-client", "loom")
+  end
   local handler = adapter.create_stream_handler(callbacks)
 
   local http = require("loom.http")

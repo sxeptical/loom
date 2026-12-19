@@ -341,4 +341,109 @@ describe("loom.agent.loop", function()
     flush_scheduled()
     assert_eq(tool_end_called, false)
   end)
+
+  it("sends the same x-opencode-session across tool turns and follow-ups, and rotates after reset()", function()
+    write_disk("note.txt", { "hello from file" })
+
+    local captured_headers = {}
+    local call_num = 0
+    http._transport = {
+      stream_request = function(opts)
+        call_num = call_num + 1
+        table.insert(captured_headers, vim.deepcopy(opts.headers))
+        if call_num == 1 then
+          -- Turn 1 of message 1: invoke read_file tool
+          opts.on_sse({
+            data = vim.json.encode({
+              choices = {
+                {
+                  delta = {
+                    tool_calls = {
+                      {
+                        index = 0,
+                        id = "tc_read_1",
+                        ["function"] = { name = "read_file", arguments = '{"path":"note.txt"}' },
+                      },
+                    },
+                  },
+                  finish_reason = "tool_calls",
+                },
+              },
+            }),
+          })
+        else
+          -- Turn 2 of message 1, message 2 follow-up, and message 3 after reset
+          opts.on_sse({
+            data = vim.json.encode({
+              choices = { { delta = { content = "reply " .. call_num }, finish_reason = "stop" } },
+            }),
+          })
+        end
+        opts.on_sse({ data = "[DONE]" })
+        opts.on_done({ status = 200 })
+        return { cancel = function() end, is_cancelled = function() return false end }
+      end,
+    }
+
+    local session = loop.create_session({ cwd = tmp_dir })
+    local initial_sid = session.get_session_id()
+    assert_match(initial_sid, "^chat_%x+$")
+    assert_eq(session.session_id, initial_sid)
+
+    local done1 = false
+    assert_eq(session.send("Read note.txt", {
+      on_done = function()
+        done1 = true
+      end,
+    }), true)
+    assert_eq(wait_until(function()
+      return done1
+    end, 2000, 10), true)
+
+    -- Follow-up message in the same conversation
+    local done2 = false
+    assert_eq(session.send("Follow-up question", {
+      on_done = function()
+        done2 = true
+      end,
+    }), true)
+    assert_eq(wait_until(function()
+      return done2
+    end, 2000, 10), true)
+
+    -- Reset must rotate to a new session ID
+    session.reset()
+    local rotated_sid = session.get_session_id()
+    assert_match(rotated_sid, "^chat_%x+$")
+    assert_eq(session.session_id, rotated_sid)
+    assert_truthy(rotated_sid ~= initial_sid)
+
+    local done3 = false
+    assert_eq(session.send("Fresh conversation", {
+      on_done = function()
+        done3 = true
+      end,
+    }), true)
+    assert_eq(wait_until(function()
+      return done3
+    end, 2000, 10), true)
+
+    assert_eq(#captured_headers, 4)
+    -- Turns 1, 2 (tool loop) and 3 (follow-up) share the exact same x-opencode-session
+    assert_eq(captured_headers[1]["x-opencode-session"], initial_sid)
+    assert_eq(captured_headers[2]["x-opencode-session"], initial_sid)
+    assert_eq(captured_headers[3]["x-opencode-session"], initial_sid)
+    -- Turn 4 after reset() uses the rotated x-opencode-session
+    assert_eq(captured_headers[4]["x-opencode-session"], rotated_sid)
+    assert_truthy(captured_headers[4]["x-opencode-session"] ~= captured_headers[1]["x-opencode-session"])
+
+    -- Each request has x-opencode-client and a distinct x-opencode-request
+    local seen_req_ids = {}
+    for _, h in ipairs(captured_headers) do
+      assert_eq(h["x-opencode-client"], "loom")
+      assert_match(h["x-opencode-request"], "^req_%x+$")
+      assert_nil(seen_req_ids[h["x-opencode-request"]])
+      seen_req_ids[h["x-opencode-request"]] = true
+    end
+  end)
 end)

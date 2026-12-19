@@ -130,7 +130,7 @@ local function cancel_handle(handle)
 end
 
 --- Create a stateful multi-turn interactive agent session.
----@param opts table|nil { cwd?, max_turns?, model?, provider?, confirm_fn?, temperature?, max_tokens?, tools?, system_prompt?, get_context? }
+---@param opts table|nil { cwd?, max_turns?, model?, provider?, confirm_fn?, temperature?, max_tokens?, tools?, system_prompt?, get_context?, session_id? }
 ---@return table session
 function M.create_session(opts)
   opts = opts or {}
@@ -142,9 +142,13 @@ function M.create_session(opts)
   local active_callbacks = nil
   local cancelled = false
   local run_id = 0
+  local session_id = (type(opts.session_id) == "string" and opts.session_id ~= "")
+      and opts.session_id
+    or providers.new_session_id("chat")
 
   local session = {
     messages = messages,
+    session_id = session_id,
   }
 
   local function is_active(id)
@@ -222,6 +226,7 @@ function M.create_session(opts)
       role = "chat",
       messages = full_messages,
       tools = tool_defs,
+      session_id = session_id,
     }
     if opts.model ~= nil then
       req.model = opts.model
@@ -500,6 +505,14 @@ function M.create_session(opts)
     for i = #messages, 1, -1 do
       messages[i] = nil
     end
+    session_id = providers.new_session_id("chat")
+    session.session_id = session_id
+  end
+
+  --- Return the current conversation session ID.
+  ---@return string
+  function session.get_session_id()
+    return session_id
   end
 
   --- Return a deep copy of conversation messages.

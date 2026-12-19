@@ -400,5 +400,60 @@ describe("loom.ghost", function()
       vim.notify = orig_notify
       assert_truthy(ok, tostring(err))
     end)
+
+    it("sends a stable per-buffer x-opencode-session across completions and distinct IDs across buffers", function()
+      local buf_a = make_buf({ "local a = " }, { filetype = "lua" })
+      local buf_b = make_buf({ "local b = " }, { filetype = "lua" })
+
+      local captured_headers = {}
+      http._transport = {
+        stream_request = function(opts)
+          table.insert(captured_headers, vim.deepcopy(opts.headers))
+          opts.on_sse({
+            data = vim.json.encode({
+              choices = { { delta = { content = "1" }, finish_reason = "stop" } },
+            }),
+          })
+          opts.on_sse({ data = "[DONE]" })
+          opts.on_done({ status = 200 })
+          return { cancel = function() end, is_cancelled = function() return false end }
+        end,
+      }
+
+      -- First completion in buf_a
+      vim.api.nvim_set_current_buf(buf_a)
+      vim.api.nvim_win_set_cursor(0, { 1, 9 })
+      assert_eq(ghost.trigger({ row = 0, col = 10 }), true)
+      local sid_a = ghost.get_session_id(buf_a)
+      assert_match(sid_a, "^ghost_%x+$")
+
+      -- Second completion in buf_a reuses the exact same session ID
+      assert_eq(ghost.trigger({ row = 0, col = 10 }), true)
+      assert_eq(ghost.get_session_id(buf_a), sid_a)
+
+      -- Completion in buf_b gets a different session ID
+      vim.api.nvim_set_current_buf(buf_b)
+      vim.api.nvim_win_set_cursor(0, { 1, 9 })
+      assert_eq(ghost.trigger({ row = 0, col = 10 }), true)
+      local sid_b = ghost.get_session_id(buf_b)
+      assert_match(sid_b, "^ghost_%x+$")
+      assert_truthy(sid_b ~= sid_a)
+
+      assert_eq(#captured_headers, 3)
+      assert_eq(captured_headers[1]["x-opencode-session"], sid_a)
+      assert_eq(captured_headers[2]["x-opencode-session"], sid_a)
+      assert_eq(captured_headers[3]["x-opencode-session"], sid_b)
+      assert_eq(captured_headers[1]["x-opencode-client"], "loom")
+      assert_eq(captured_headers[2]["x-opencode-client"], "loom")
+      assert_eq(captured_headers[3]["x-opencode-client"], "loom")
+      assert_match(captured_headers[1]["x-opencode-request"], "^req_%x+$")
+      assert_match(captured_headers[2]["x-opencode-request"], "^req_%x+$")
+      assert_truthy(captured_headers[1]["x-opencode-request"] ~= captured_headers[2]["x-opencode-request"])
+
+      -- Wiping buf_a cleans up its cached session ID via BufWipeout
+      vim.api.nvim_buf_delete(buf_a, { force = true })
+      assert_nil(ghost.get_session_id(buf_a))
+      assert_eq(ghost.get_session_id(buf_b), sid_b)
+    end)
   end)
 end)

@@ -312,7 +312,7 @@ function M._build_messages(ctx, prompt, opts)
 end
 
 --- Open the floating edit prompt for the current line, visual selection, or explicit range.
----@param opts table|nil { bufnr?, start_line?, end_line?, model?, provider?, is_insert?, default_text?, start_insert?, on_cancel? }
+---@param opts table|nil { bufnr?, start_line?, end_line?, model?, provider?, is_insert?, default_text?, start_insert?, session_id?, on_cancel? }
 ---@return table|nil prompt_handle
 function M.open_prompt(opts)
   opts = opts or {}
@@ -362,6 +362,7 @@ function M.open_prompt(opts)
       is_insert = is_insert,
       temperature = opts.temperature,
       max_tokens = opts.max_tokens,
+      session_id = opts.session_id,
       on_accept = opts.on_accept,
       on_reject = opts.on_reject,
     })
@@ -369,7 +370,7 @@ function M.open_prompt(opts)
 end
 
 --- Run a live streaming inline edit against `opts.bufnr` for `[start_line, end_line]`.
----@param opts table { bufnr?, start_line, end_line, prompt, model?, provider?, is_insert?, previous_prompt?, previous_code?, temperature?, max_tokens?, on_accept?, on_reject? }
+---@param opts table { bufnr?, start_line, end_line, prompt, model?, provider?, is_insert?, previous_prompt?, previous_code?, temperature?, max_tokens?, session_id?, on_accept?, on_reject? }
 ---@return table|nil session
 function M.run(opts)
   opts = opts or {}
@@ -410,6 +411,10 @@ function M.run(opts)
     previous_code = opts.previous_code,
   })
 
+  local session_id = (type(opts.session_id) == "string" and opts.session_id ~= "")
+      and opts.session_id
+    or providers.new_session_id("edit")
+
   local session = diff.start_session(bufnr, {
     start_line = start_line,
     end_line = end_line,
@@ -424,6 +429,7 @@ function M.run(opts)
   session.model = opts.model
   session.provider = opts.provider
   session.is_insert = is_insert
+  session.session_id = session_id
 
   local ui_status = load_optional("loom.ui.status")
   if ui_status and type(ui_status.show) == "function" then
@@ -440,6 +446,7 @@ function M.run(opts)
   local req = {
     role = "edit",
     messages = messages,
+    session_id = session_id,
   }
   if opts.model ~= nil then
     req.model = opts.model
@@ -554,6 +561,9 @@ function M.refine(bufnr, opts)
   local prev_code = table.concat(session.current_lines or {}, "\n")
   local model = opts.model ~= nil and opts.model or session.model
   local provider = opts.provider ~= nil and opts.provider or session.provider
+  local session_id = (type(opts.session_id) == "string" and opts.session_id ~= "")
+      and opts.session_id
+    or session.session_id
   local on_accept = opts.on_accept ~= nil and opts.on_accept or session.on_accept
   local on_reject = opts.on_reject ~= nil and opts.on_reject or session.on_reject
 
@@ -577,6 +587,7 @@ function M.refine(bufnr, opts)
       provider = provider,
       temperature = opts.temperature,
       max_tokens = opts.max_tokens,
+      session_id = session_id,
       on_accept = on_accept,
       on_reject = on_reject,
     })

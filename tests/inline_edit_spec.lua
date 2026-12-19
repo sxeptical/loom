@@ -260,5 +260,62 @@ describe("loom.inline_edit", function()
       assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "l1", "L2_NEW", "L3_NEW", "l4" })
       assert_eq(inline_edit.status(buf), "review")
     end)
+
+    it("sends x-opencode-session and preserves the same ID across refine()", function()
+      local buf = make_buf({ "top", "orig()", "bot" }, { filetype = "lua" })
+      vim.api.nvim_set_current_buf(buf)
+
+      local captured_headers = {}
+      http._transport = {
+        stream_request = function(opts)
+          table.insert(captured_headers, vim.deepcopy(opts.headers))
+          local reply = "v" .. #captured_headers .. "()"
+          opts.on_sse({
+            data = vim.json.encode({
+              choices = { { delta = { content = reply }, finish_reason = "stop" } },
+            }),
+          })
+          opts.on_sse({ data = "[DONE]" })
+          opts.on_done({ status = 200 })
+          return { cancel = function() end, is_cancelled = function() return false end }
+        end,
+      }
+
+      local session1 = inline_edit.run({
+        bufnr = buf,
+        start_line = 2,
+        end_line = 2,
+        prompt = "first edit",
+      })
+      assert_truthy(session1)
+      assert_match(session1.session_id, "^edit_%x+$")
+
+      -- Refine should reuse the exact same x-opencode-session ID
+      local session2 = inline_edit.refine(buf, { prompt = "second pass" })
+      assert_truthy(session2)
+      assert_eq(session2.session_id, session1.session_id)
+
+      -- Accept and start an unrelated new edit -> new session ID
+      inline_edit.accept(buf)
+      local session3 = inline_edit.run({
+        bufnr = buf,
+        start_line = 2,
+        end_line = 2,
+        prompt = "brand new edit",
+      })
+      assert_truthy(session3)
+      assert_match(session3.session_id, "^edit_%x+$")
+      assert_truthy(session3.session_id ~= session1.session_id)
+
+      assert_eq(#captured_headers, 3)
+      assert_eq(captured_headers[1]["x-opencode-session"], session1.session_id)
+      assert_eq(captured_headers[2]["x-opencode-session"], session1.session_id)
+      assert_eq(captured_headers[3]["x-opencode-session"], session3.session_id)
+      assert_eq(captured_headers[1]["x-opencode-client"], "loom")
+      assert_eq(captured_headers[2]["x-opencode-client"], "loom")
+      assert_match(captured_headers[1]["x-opencode-request"], "^req_%x+$")
+      assert_match(captured_headers[2]["x-opencode-request"], "^req_%x+$")
+      assert_truthy(captured_headers[1]["x-opencode-request"] ~= captured_headers[2]["x-opencode-request"])
+    end)
   end)
 end)

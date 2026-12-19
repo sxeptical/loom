@@ -34,13 +34,41 @@ local state = {
   last_accepted = nil,
   suppress_autocmds = false,
   mapped_keys = {},
+  buffer_sessions = {},
 }
+
+local session_cleanup_group = vim.api.nvim_create_augroup("LoomGhostSessions", { clear = true })
+vim.api.nvim_create_autocmd("BufWipeout", {
+  group = session_cleanup_group,
+  callback = function(ev)
+    if ev and ev.buf then
+      state.buffer_sessions[ev.buf] = nil
+    end
+  end,
+})
 
 local function normalize_bufnr(bufnr)
   if not bufnr or bufnr == 0 then
     return vim.api.nvim_get_current_buf()
   end
   return bufnr
+end
+
+local function get_buffer_session_id(bufnr)
+  local sid = state.buffer_sessions[bufnr]
+  if type(sid) ~= "string" or sid == "" then
+    local providers = require("loom.providers")
+    sid = providers.new_session_id("ghost")
+    state.buffer_sessions[bufnr] = sid
+  end
+  return sid
+end
+
+--- Return the cached ghost-completion session ID for `bufnr`, or nil if none has been assigned yet.
+---@param bufnr integer|nil
+---@return string|nil
+function M.get_session_id(bufnr)
+  return state.buffer_sessions[normalize_bufnr(bufnr)]
 end
 
 local function get_cfg()
@@ -717,12 +745,17 @@ function M.trigger(opts)
     end
   end
 
+  local session_id = (type(opts.session_id) == "string" and opts.session_id ~= "")
+      and opts.session_id
+    or get_buffer_session_id(ctx.bufnr)
+
   local messages = M._build_messages(ctx)
   local req = {
     role = "completion",
     messages = messages,
     max_tokens = opts.max_tokens or 256,
     temperature = opts.temperature ~= nil and opts.temperature or 0.1,
+    session_id = session_id,
   }
   if opts.model then
     req.model = opts.model
@@ -992,6 +1025,7 @@ end
 ---@param opts table|nil Optional overrides on top of `config.get().ghost`
 function M.setup(opts)
   M.clear()
+  state.buffer_sessions = {}
   state.opts = type(opts) == "table" and vim.deepcopy(opts) or {}
 
   local cfg = get_cfg()
