@@ -1,0 +1,404 @@
+local config = require("loom.config")
+local http = require("loom.http")
+local ghost = require("loom.ghost")
+local loom = require("loom")
+
+describe("loom.ghost", function()
+  local created_bufs = {}
+  local saved_env = {}
+
+  local function make_buf(lines, opts)
+    opts = opts or {}
+    local buf = vim.api.nvim_create_buf(true, false)
+    table.insert(created_bufs, buf)
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    if opts.filetype then
+      vim.bo[buf].filetype = opts.filetype
+    end
+    if opts.buftype then
+      vim.bo[buf].buftype = opts.buftype
+    end
+    if opts.modifiable ~= nil then
+      vim.bo[buf].modifiable = opts.modifiable
+    end
+    return buf
+  end
+
+  local function get_extmarks(buf)
+    return vim.api.nvim_buf_get_extmarks(buf, ghost.ns, 0, -1, { details = true })
+  end
+
+  before_each(function()
+    saved_env.OPENCODE_API_KEY = vim.env.OPENCODE_API_KEY
+    vim.env.OPENCODE_API_KEY = "test-ghost-key"
+    http._transport = nil
+    config.setup(nil)
+    ghost.setup()
+  end)
+
+  after_each(function()
+    ghost.clear()
+    http._transport = nil
+    for _, buf in ipairs(created_bufs) do
+      if vim.api.nvim_buf_is_valid(buf) then
+        pcall(vim.api.nvim_buf_delete, buf, { force = true })
+      end
+    end
+    created_bufs = {}
+    vim.env.OPENCODE_API_KEY = saved_env.OPENCODE_API_KEY
+    config.setup(nil)
+  end)
+
+  describe("_clean_completion", function()
+    it("strips markdown code fences while preserving leading indentation", function()
+      local fenced = "```lua\n  local x = 1\n  return x\n```"
+      assert_eq(ghost._clean_completion(fenced), "  local x = 1\n  return x")
+
+      assert_eq(ghost._clean_completion("```return 42```"), "return 42")
+      -- Incomplete opening fence during streaming yields empty string
+      assert_eq(ghost._clean_completion("```lua"), "")
+      -- Leading spaces without fences are preserved
+      assert_eq(ghost._clean_completion("    return x"), "    return x")
+      -- Echoed cursor sentinel stripped
+      assert_eq(ghost._clean_completion("<|cursor|> + 1"), " + 1")
+    end)
+
+    it("strips accidental prefix and suffix overlap with the current line", function()
+      -- Model echoes end of prefix ("return ")
+      local ctx1 = { line = "  return ", col = 9 }
+      assert_eq(ghost._clean_completion("return value", ctx1), "value")
+
+      -- Model duplicates suffix (")") when unbalanced, but keeps balanced "()"
+      local ctx2 = { line = "print(x)", col = 7 }
+      assert_eq(ghost._clean_completion(" + 1)", ctx2), " + 1")
+      assert_eq(ghost._clean_completion(" + foo()", ctx2), " + foo()")
+
+      -- Multi-char suffix overlap stripped
+      local ctx3 = { line = "local a = ;", col = 10 }
+      assert_eq(ghost._clean_completion("42;", ctx3), "42")
+    end)
+  end)
+
+  describe("_take_word and _take_line", function()
+    it("_take_word splits leading spaces + word, punctuation, and newlines", function()
+      local c1, r1 = ghost._take_word("  foo_bar(1)\n  baz")
+      assert_eq(c1, "  foo_bar")
+      assert_eq(r1, "(1)\n  baz")
+
+      local c2, r2 = ghost._take_word(r1)
+      assert_eq(c2, "(")
+      assert_eq(r2, "1)\n  baz")
+
+      local c3, r3 = ghost._take_word(r2)
+      assert_eq(c3, "1")
+      assert_eq(r3, ")\n  baz")
+
+      local c4, r4 = ghost._take_word(r3)
+      assert_eq(c4, ")")
+      assert_eq(r4, "\n  baz")
+
+      local c5, r5 = ghost._take_word(r4)
+      assert_eq(c5, "\n")
+      assert_eq(r5, "  baz")
+
+      local c6, r6 = ghost._take_word(r5)
+      assert_eq(c6, "  baz")
+      assert_eq(r6, "")
+    end)
+
+    it("_take_line splits multiline suggestions without leaving stray blank lines", function()
+      local c1, r1 = ghost._take_line("line1\n  line2\n\n  line3")
+      assert_eq(c1, "line1")
+      assert_eq(r1, "\n  line2\n\n  line3")
+
+      local c2, r2 = ghost._take_line(r1)
+      assert_eq(c2, "\n  line2")
+      assert_eq(r2, "\n\n  line3")
+
+      local c3, r3 = ghost._take_line(r2)
+      assert_eq(c3, "\n")
+      assert_eq(r3, "\n  line3")
+
+      local c4, r4 = ghost._take_line(r3)
+      assert_eq(c4, "\n  line3")
+      assert_eq(r4, "")
+    end)
+  end)
+
+  describe("_render", function()
+    it("renders single-line inline virt_text, multiline virt_lines, and newline-first virt_lines", function()
+      local buf = make_buf({ "local x = " })
+
+      local id1 = ghost._render(buf, 0, 10, "42")
+      assert_truthy(id1)
+      local marks1 = get_extmarks(buf)
+      assert_eq(#marks1, 1)
+      assert_eq(marks1[1][2], 0)
+      assert_eq(marks1[1][3], 10)
+      assert_eq(marks1[1][4].virt_text, { { "42", "LoomGhost" } })
+      assert_eq(marks1[1][4].virt_text_pos, "inline")
+      assert_nil(marks1[1][4].virt_lines)
+
+      -- Multiline suggestion
+      ghost._render(buf, 0, 10, "function()\n  return 1\nend")
+      local marks2 = get_extmarks(buf)
+      assert_eq(#marks2, 1)
+      assert_eq(marks2[1][4].virt_text, { { "function()", "LoomGhost" } })
+      assert_eq(marks2[1][4].virt_lines, {
+        { { "  return 1", "LoomGhost" } },
+        { { "end", "LoomGhost" } },
+      })
+
+      -- Newline-first suggestion (empty first line + virt_lines)
+      ghost._render(buf, 0, 10, "\n  local y = 2")
+      local marks3 = get_extmarks(buf)
+      assert_eq(#marks3, 1)
+      assert_nil(marks3[1][4].virt_text)
+      assert_eq(marks3[1][4].virt_lines, {
+        { { "  local y = 2", "LoomGhost" } },
+      })
+
+      -- Clearing with empty string removes extmark
+      assert_nil(ghost._render(buf, 0, 10, ""))
+      assert_eq(#get_extmarks(buf), 0)
+    end)
+  end)
+
+  describe("streaming, acceptance, dismissal, and invalidation", function()
+    it("streams via mocked http._transport into extmarks and supports full accept()", function()
+      local buf = make_buf({ "local sum = " }, { filetype = "lua" })
+      vim.api.nvim_set_current_buf(buf)
+      vim.api.nvim_win_set_cursor(0, { 1, 11 })
+
+      local captured_stdin = nil
+      http._transport = function(_cmd, sys_opts, on_exit)
+        captured_stdin = sys_opts.stdin
+        sys_opts.stdout(nil, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+        sys_opts.stdout(nil, 'data: {"choices":[{"delta":{"content":"```lua\\n"}}]}\r\n\r\n')
+        sys_opts.stdout(nil, 'data: {"choices":[{"delta":{"content":"a + b\\n"}}]}\r\n\r\n')
+        sys_opts.stdout(nil, 'data: {"choices":[{"delta":{"content":"return sum\\n```"},"finish_reason":"stop"}]}\r\n\r\n')
+        sys_opts.stdout(nil, "data: [DONE]\r\n\r\n")
+        on_exit({ code = 0 })
+        return { kill = function() end }
+      end
+
+      assert_eq(ghost.status(), "idle")
+      local started = ghost.trigger({ row = 0, col = 12 })
+      assert_eq(started, true)
+      assert_eq(ghost.status(), "streaming")
+
+      flush_scheduled()
+
+      -- Verify FIM request used completion_model
+      local body = vim.json.decode(captured_stdin)
+      assert_eq(body.model, "glm-5.3-flash")
+      assert_match(body.messages[2].content, "<|cursor|>")
+
+      assert_eq(ghost.status(), "ready")
+      assert_eq(ghost.has_suggestion(buf), true)
+      assert_eq(ghost.get_suggestion(buf), "a + b\nreturn sum")
+      local marks = get_extmarks(buf)
+      assert_eq(#marks, 1)
+      assert_eq(marks[1][4].virt_text, { { "a + b", "LoomGhost" } })
+      assert_eq(marks[1][4].virt_lines, { { { "return sum", "LoomGhost" } } })
+
+      -- Accept full multiline suggestion
+      assert_eq(ghost.accept(), true)
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), {
+        "local sum = a + b",
+        "return sum",
+      })
+      assert_eq(ghost.has_suggestion(buf), false)
+      assert_eq(#get_extmarks(buf), 0)
+      assert_eq(ghost.status(), "idle")
+      -- Cursor moved to line 2
+      local pos = vim.api.nvim_win_get_cursor(0)
+      assert_eq(pos[1], 2)
+    end)
+
+    it("supports partial accept_word() and accept_line() updating buffer, cursor, and remaining ghost text", function()
+      local buf = make_buf({ "local " }, { filetype = "lua" })
+      vim.api.nvim_set_current_buf(buf)
+      vim.api.nvim_win_set_cursor(0, { 1, 5 })
+
+      http._transport = {
+        stream_request = function(opts)
+          opts.on_sse({
+            data = vim.json.encode({
+              choices = {
+                { delta = { content = "foo = 1\nlocal bar = 2\nreturn foo + bar" }, finish_reason = "stop" },
+              },
+            }),
+          })
+          opts.on_sse({ data = "[DONE]" })
+          opts.on_done({ status = 200 })
+          return { cancel = function() end, is_cancelled = function() return false end }
+        end,
+      }
+
+      assert_eq(ghost.trigger({ row = 0, col = 6 }), true)
+      assert_eq(ghost.get_suggestion(buf), "foo = 1\nlocal bar = 2\nreturn foo + bar")
+
+      -- Accept first word: "foo"
+      assert_eq(ghost.accept_word(), true)
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "local foo" })
+      assert_eq(ghost.get_suggestion(buf), " = 1\nlocal bar = 2\nreturn foo + bar")
+      local marks = get_extmarks(buf)
+      assert_eq(#marks, 1)
+      assert_eq(marks[1][4].virt_text, { { " = 1", "LoomGhost" } })
+
+      -- Accept rest of first line: " = 1"
+      assert_eq(ghost.accept_line(), true)
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "local foo = 1" })
+      assert_eq(ghost.get_suggestion(buf), "\nlocal bar = 2\nreturn foo + bar")
+
+      -- Accept second line: "\nlocal bar = 2"
+      assert_eq(ghost.accept_line(), true)
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), {
+        "local foo = 1",
+        "local bar = 2",
+      })
+      assert_eq(ghost.get_suggestion(buf), "\nreturn foo + bar")
+      assert_eq(vim.api.nvim_win_get_cursor(0)[1], 2)
+
+      -- Accept final line: "\nreturn foo + bar"
+      assert_eq(ghost.accept_line(), true)
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), {
+        "local foo = 1",
+        "local bar = 2",
+        "return foo + bar",
+      })
+      assert_eq(ghost.has_suggestion(buf), false)
+      assert_eq(#get_extmarks(buf), 0)
+    end)
+
+    it("dismiss() cancels active stream and clears extmarks", function()
+      local buf = make_buf({ "local x = " })
+      vim.api.nvim_set_current_buf(buf)
+      vim.api.nvim_win_set_cursor(0, { 1, 9 })
+
+      local cancelled = false
+      local saved_opts
+      http._transport = {
+        stream_request = function(opts)
+          saved_opts = opts
+          opts.on_sse({ data = '{"choices":[{"delta":{"content":"123"}}]}' })
+          return {
+            cancel = function()
+              cancelled = true
+            end,
+            is_cancelled = function()
+              return cancelled
+            end,
+          }
+        end,
+      }
+
+      assert_eq(ghost.trigger({ row = 0, col = 10 }), true)
+      assert_eq(ghost.get_suggestion(buf), "123")
+      assert_eq(#get_extmarks(buf), 1)
+
+      assert_eq(ghost.dismiss(), true)
+      assert_eq(cancelled, true)
+      assert_eq(ghost.has_suggestion(buf), false)
+      assert_eq(#get_extmarks(buf), 0)
+
+      -- Late SSE event after dismiss must be ignored
+      saved_opts.on_sse({ data = '{"choices":[{"delta":{"content":"456"}}]}' })
+      assert_eq(ghost.has_suggestion(buf), false)
+      assert_eq(#get_extmarks(buf), 0)
+    end)
+
+    it("invalidates stale streamed tokens when changedtick changes or cursor moves", function()
+      local buf = make_buf({ "line 1", "line 2" })
+      vim.api.nvim_set_current_buf(buf)
+      vim.api.nvim_win_set_cursor(0, { 1, 5 })
+
+      -- Case 1: changedtick changes mid-stream
+      local cancelled1 = false
+      local saved_opts1
+      http._transport = {
+        stream_request = function(opts)
+          saved_opts1 = opts
+          return {
+            cancel = function()
+              cancelled1 = true
+            end,
+            is_cancelled = function()
+              return cancelled1
+            end,
+          }
+        end,
+      }
+
+      assert_eq(ghost.trigger({ row = 0, col = 6 }), true)
+      vim.api.nvim_buf_set_lines(buf, 0, 1, false, { "line 1 edited" })
+
+      saved_opts1.on_sse({ data = '{"choices":[{"delta":{"content":"stale"}}]}' })
+      saved_opts1.on_done({ status = 200 })
+
+      assert_eq(cancelled1, true)
+      assert_eq(ghost.has_suggestion(buf), false)
+      assert_eq(#get_extmarks(buf), 0)
+
+      -- Case 2: cursor moves mid-stream
+      local cancelled2 = false
+      local saved_opts2
+      http._transport = {
+        stream_request = function(opts)
+          saved_opts2 = opts
+          return {
+            cancel = function()
+              cancelled2 = true
+            end,
+            is_cancelled = function()
+              return cancelled2
+            end,
+          }
+        end,
+      }
+
+      vim.api.nvim_win_set_cursor(0, { 1, 5 })
+      assert_eq(ghost.trigger({ row = 0, col = 6 }), true)
+      -- Move cursor to line 2
+      vim.api.nvim_win_set_cursor(0, { 2, 0 })
+
+      saved_opts2.on_sse({ data = '{"choices":[{"delta":{"content":"moved"}}]}' })
+      saved_opts2.on_done({ status = 200 })
+
+      assert_eq(cancelled2, true)
+      assert_eq(ghost.has_suggestion(buf), false)
+      assert_eq(#get_extmarks(buf), 0)
+    end)
+
+    it("skips non-normal and unmodifiable buffers and toggles via :LoomToggleGhost", function()
+      local scratch = make_buf({ "help" }, { buftype = "nofile" })
+      vim.api.nvim_set_current_buf(scratch)
+      assert_eq(ghost.trigger(), false)
+
+      local readonly = make_buf({ "ro" }, { modifiable = false })
+      vim.api.nvim_set_current_buf(readonly)
+      assert_eq(ghost.trigger(), false)
+
+      -- :LoomToggleGhost and loom.status()
+      local orig_notify = vim.notify
+      vim.notify = function() end
+      local ok, err = pcall(function()
+        loom.setup({ providers = { opencode_go = { api_key = "k" } } })
+        assert_eq(ghost.is_enabled(), true)
+        assert_match(loom.status(), "ghost:idle")
+
+        vim.cmd("LoomToggleGhost")
+        assert_eq(ghost.is_enabled(), false)
+        assert_eq(ghost.status(), "disabled")
+        assert_match(loom.status(), "ghost:disabled")
+
+        vim.cmd("LoomToggleGhost")
+        assert_eq(ghost.is_enabled(), true)
+        assert_eq(ghost.status(), "idle")
+      end)
+      vim.notify = orig_notify
+      assert_truthy(ok, tostring(err))
+    end)
+  end)
+end)

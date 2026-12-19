@@ -4,6 +4,18 @@ local M = {}
 
 M._setup_done = false
 
+local function load_optional(modname)
+  local ok, mod = pcall(require, modname)
+  if ok then
+    return mod
+  end
+  local escaped = modname:gsub("%.", "%%.")
+  if type(mod) == "string" and mod:find("module '" .. escaped .. "' not found", 1, false) then
+    return nil
+  end
+  error(mod)
+end
+
 local function apply_highlights()
   vim.api.nvim_set_hl(0, "LoomGhost", { link = "Comment", default = true })
   vim.api.nvim_set_hl(0, "LoomDiffAdd", { link = "DiffAdd", default = true })
@@ -20,10 +32,37 @@ function M._setup_highlights()
   })
 end
 
---- Display active provider, model, and configuration status.
+local function get_ghost_status()
+  local ghost = load_optional("loom.ghost")
+  if ghost and type(ghost.status) == "function" then
+    return ghost.status()
+  end
+  local cfg = config.get()
+  return (cfg.ghost and cfg.ghost.enabled) and "idle" or "disabled"
+end
+
+--- Return a concise single-line statusline string (safe to call from statusline/lualine).
 ---@return string
 function M.status()
-  local cfg = config.get()
+  local provider = config.get_provider()
+  if not provider then
+    return "loom: unconfigured"
+  end
+
+  local ghost_state = get_ghost_status()
+  local key_state = provider.api_key and "configured" or "no-key"
+  return string.format(
+    "loom: %s/%s [ghost:%s, key:%s]",
+    provider.name,
+    tostring(provider.model),
+    tostring(ghost_state),
+    key_state
+  )
+end
+
+--- Display detailed provider, model, and ghost configuration status via `vim.notify`.
+---@return string
+function M.show_status()
   local provider, err = config.get_provider()
   if not provider then
     local msg = err or "loom.nvim: no active provider configured"
@@ -41,13 +80,13 @@ function M.status()
   end
 
   local lines = {
-    string.format("loom.nvim status:"),
+    "loom.nvim status:",
     string.format("  provider:         %s (adapter: %s)", provider.name, tostring(provider.adapter)),
     string.format("  model:            %s", tostring(provider.model)),
     string.format("  completion_model: %s", tostring(provider.completion_model)),
     string.format("  base_url:         %s", tostring(provider.base_url)),
     string.format("  api_key:          %s", key_status),
-    string.format("  ghost:            %s", (cfg.ghost and cfg.ghost.enabled) and "enabled" or "disabled"),
+    string.format("  ghost:            %s", tostring(get_ghost_status())),
   }
   local summary = table.concat(lines, "\n")
   vim.notify(summary, vim.log.levels.INFO)
@@ -97,7 +136,7 @@ end
 
 function M._register_commands()
   vim.api.nvim_create_user_command("LoomStatus", function()
-    M.status()
+    M.show_status()
   end, {
     desc = "Show loom.nvim provider and configuration status",
     force = true,
@@ -114,6 +153,26 @@ function M._register_commands()
     desc = "List and select an active model for loom.nvim",
     force = true,
   })
+
+  vim.api.nvim_create_user_command("LoomToggleGhost", function()
+    local ghost = require("loom.ghost")
+    local enabled = ghost.toggle()
+    vim.notify(
+      "loom.nvim: ghost text " .. (enabled and "enabled" or "disabled"),
+      vim.log.levels.INFO
+    )
+  end, {
+    desc = "Toggle inline ghost-text autocomplete",
+    force = true,
+  })
+
+  vim.api.nvim_create_user_command("LoomComplete", function()
+    local ghost = require("loom.ghost")
+    ghost.trigger({ manual = true })
+  end, {
+    desc = "Manually trigger inline ghost-text completion at cursor",
+    force = true,
+  })
 end
 
 --- Initialize loom.nvim with optional user configuration overrides.
@@ -123,6 +182,12 @@ function M.setup(opts)
   local cfg = config.setup(opts)
   M._setup_highlights()
   M._register_commands()
+
+  local ghost = load_optional("loom.ghost")
+  if ghost and type(ghost.setup) == "function" then
+    ghost.setup()
+  end
+
   M._setup_done = true
   return cfg
 end

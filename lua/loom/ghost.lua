@@ -1,0 +1,1070 @@
+local config = require("loom.config")
+
+local M = {}
+
+M.ns = vim.api.nvim_create_namespace("loom_ghost")
+
+local uv = vim.uv or vim.loop
+
+local OPEN_FOR_CLOSE = {
+  [")"] = "(",
+  ["]"] = "[",
+  ["}"] = "{",
+}
+
+local SYSTEM_PROMPT = table.concat({
+  "You are an inline code completion engine.",
+  "Output ONLY the exact raw text to insert at `<|cursor|>`.",
+  "Do not repeat any text before or after `<|cursor|>`.",
+  "Do not wrap the output in markdown code fences, backticks, or explanations.",
+  "Preserve exact indentation and whitespace.",
+  "If no completion is appropriate, output nothing.",
+}, "\n")
+
+local state = {
+  enabled = nil,
+  opts = {},
+  timer = nil,
+  handle = nil,
+  streaming = false,
+  request_id = 0,
+  suggestion = nil,
+  extmark_id = nil,
+  scheduled = nil,
+  last_accepted = nil,
+  suppress_autocmds = false,
+  mapped_keys = {},
+}
+
+local function normalize_bufnr(bufnr)
+  if not bufnr or bufnr == 0 then
+    return vim.api.nvim_get_current_buf()
+  end
+  return bufnr
+end
+
+local function get_cfg()
+  local cfg = config.get()
+  local ghost_cfg = (type(cfg) == "table" and type(cfg.ghost) == "table") and cfg.ghost or {}
+  if state.opts and next(state.opts) ~= nil then
+    return vim.tbl_deep_extend("force", vim.deepcopy(ghost_cfg), state.opts)
+  end
+  return ghost_cfg
+end
+
+local function get_cursor()
+  local pos = vim.api.nvim_win_get_cursor(0)
+  return pos[1] - 1, pos[2]
+end
+
+local function is_valid_buffer(bufnr, allow_non_normal)
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+    return false
+  end
+  if not vim.bo[bufnr].modifiable then
+    return false
+  end
+  if not allow_non_normal and vim.bo[bufnr].buftype ~= "" then
+    return false
+  end
+  return true
+end
+
+local function is_same_pos(marker, bufnr, tick, row, col)
+  if not marker then
+    return false
+  end
+  if marker.bufnr ~= bufnr or marker.changedtick ~= tick then
+    return false
+  end
+  local m_row = marker.cursor_row ~= nil and marker.cursor_row or marker.row
+  local m_col = marker.cursor_col ~= nil and marker.cursor_col or marker.col
+  return m_row == row and m_col == col
+end
+
+local function stop_timer()
+  if state.timer then
+    local t = state.timer
+    state.timer = nil
+    pcall(function()
+      t:stop()
+    end)
+    pcall(function()
+      if not t:is_closing() then
+        t:close()
+      end
+    end)
+  end
+  state.scheduled = nil
+end
+
+local function cancel_stream()
+  state.request_id = state.request_id + 1
+  state.streaming = false
+  if state.handle then
+    local h = state.handle
+    state.handle = nil
+    if type(h.cancel) == "function" then
+      pcall(h.cancel)
+    end
+  end
+end
+
+local function clear_extmark(bufnr)
+  if bufnr and vim.api.nvim_buf_is_valid(bufnr) then
+    vim.api.nvim_buf_clear_namespace(bufnr, M.ns, 0, -1)
+  end
+  state.extmark_id = nil
+end
+
+local function count_char(str, ch)
+  local n = 0
+  local i = 1
+  while true do
+    local found = str:find(ch, i, true)
+    if not found then
+      break
+    end
+    n = n + 1
+    i = found + 1
+  end
+  return n
+end
+
+local function should_strip_single_suffix(text, ch)
+  if ch:match("[%w%s]") then
+    return false
+  end
+  local opener = OPEN_FOR_CLOSE[ch]
+  if opener then
+    return count_char(text, ch) > count_char(text, opener)
+  end
+  if ch == '"' or ch == "'" or ch == "`" then
+    return (count_char(text, ch) % 2) == 1
+  end
+  return true
+end
+
+--- Clean raw completion text: strip accidental markdown fences and prefix/suffix
+--- overlap with the current line while preserving leading indentation/spaces.
+---@param raw string|nil
+---@param ctx table|nil { line?: string, col?: integer }
+---@return string
+function M._clean_completion(raw, ctx)
+  if type(raw) ~= "string" or raw == "" then
+    return ""
+  end
+
+  local text = raw:gsub("\r\n", "\n"):gsub("\r", "\n")
+
+  -- Strip accidental markdown code fences while keeping inner indentation intact.
+  local single_line = text:match("^[ \t]*```([^`\n]+)```[ \t]*$")
+  if single_line ~= nil then
+    text = single_line
+  else
+    local had_open_fence = false
+    local after_open = text:match("^[ \t]*\n?```[^\n]*\n(.*)")
+    if after_open ~= nil then
+      text = after_open
+      had_open_fence = true
+    elseif text:match("^[ \t]*\n?```[^\n]*$") then
+      -- Incomplete opening fence line while streaming (e.g. "```" or "```lua")
+      return ""
+    end
+
+    if had_open_fence then
+      local before_close = text:match("^(.*)\n[ \t]*```[ \t]*\n*$")
+      if before_close ~= nil then
+        text = before_close
+      elseif text:match("^[ \t]*```[ \t]*\n*$") then
+        return ""
+      else
+        local inline_close = text:match("^(.*)```[ \t]*\n*$")
+        if inline_close ~= nil then
+          text = inline_close
+        end
+      end
+    else
+      local before_close = text:match("^(.*)\n[ \t]*```[ \t]*\n*$")
+      if before_close ~= nil then
+        text = before_close
+      end
+    end
+  end
+
+  -- Strip echoed cursor sentinel if the model emitted it at the start.
+  if text:sub(1, 10) == "<|cursor|>" then
+    text = text:sub(11)
+  end
+
+  if text == "" then
+    return ""
+  end
+
+  -- Strip accidental overlap with current line prefix / suffix around cursor.
+  if type(ctx) == "table" and type(ctx.line) == "string" and type(ctx.col) == "number" then
+    local col = math.max(0, math.min(ctx.col, #ctx.line))
+    local before = ctx.line:sub(1, col)
+    local after = ctx.line:sub(col + 1)
+
+    if before ~= "" and text ~= "" then
+      local max_k = math.min(#before, #text)
+      for k = max_k, 2, -1 do
+        local overlap = before:sub(#before - k + 1)
+        if text:sub(1, k) == overlap and overlap:match("%S") then
+          text = text:sub(k + 1)
+          break
+        end
+      end
+    end
+
+    if after ~= "" and text ~= "" then
+      local max_k = math.min(#after, #text)
+      for k = max_k, 1, -1 do
+        local overlap = after:sub(1, k)
+        if text:sub(#text - k + 1) == overlap and overlap:match("%S") then
+          if k >= 2 or should_strip_single_suffix(text, overlap) then
+            text = text:sub(1, #text - k)
+            break
+          end
+        end
+      end
+    end
+  end
+
+  return text
+end
+
+--- Extract the next word chunk from ghost text (leading horizontal whitespace +
+--- next word/identifier or punctuation token, or newline at EOL).
+---@param text string|nil
+---@return string chunk
+---@return string rest
+function M._take_word(text)
+  if type(text) ~= "string" or text == "" then
+    return "", ""
+  end
+
+  -- Leading horizontal whitespace + newline at EOL
+  local ws_nl = text:match("^[ \t]*\n")
+  if ws_nl then
+    return ws_nl, text:sub(#ws_nl + 1)
+  end
+
+  -- Leading horizontal whitespace + identifier/word
+  local word = text:match("^[ \t]*[%w_]+")
+  if word then
+    return word, text:sub(#word + 1)
+  end
+
+  -- Leading horizontal whitespace + punctuation token
+  local punct = text:match("^[ \t]*[^%w_%s]+")
+  if punct then
+    return punct, text:sub(#punct + 1)
+  end
+
+  -- Remaining horizontal whitespace
+  local ws = text:match("^[ \t]+")
+  if ws then
+    return ws, text:sub(#ws + 1)
+  end
+
+  return text:sub(1, 1), text:sub(2)
+end
+
+--- Extract the next line chunk from ghost text.
+--- If the first line before `\n` is non-empty and more text follows, returns up
+--- to `\n` so the remainder starts with `\n` (avoiding stray blank lines if the
+--- user stops accepting). If the text starts with `\n` followed by another line,
+--- returns `\n` plus that next line.
+---@param text string|nil
+---@return string chunk
+---@return string rest
+function M._take_line(text)
+  if type(text) ~= "string" or text == "" then
+    return "", ""
+  end
+
+  local nl = text:find("\n", 1, true)
+  if not nl then
+    return text, ""
+  end
+
+  if nl == 1 then
+    -- Starts with newline: include the next line up to its trailing newline.
+    local next_nl = text:find("\n", 2, true)
+    if not next_nl then
+      return text, ""
+    end
+    if next_nl == 2 then
+      -- Consecutive newlines ("\n\n..."): consume one blank line.
+      return "\n", text:sub(2)
+    end
+    return text:sub(1, next_nl - 1), text:sub(next_nl)
+  end
+
+  if nl == #text then
+    return text, ""
+  end
+
+  return text:sub(1, nl - 1), text:sub(nl)
+end
+
+--- Render ghost text into `bufnr` at 0-indexed `(row, col)` using the `loom_ghost`
+--- extmark namespace (`virt_text` inline for first line, `virt_lines` for subsequent lines).
+---@param bufnr integer|nil
+---@param row integer 0-indexed line number
+---@param col integer 0-indexed byte column
+---@param text string|nil
+---@return integer|nil extmark_id
+function M._render(bufnr, row, col, text)
+  bufnr = normalize_bufnr(bufnr)
+  if not vim.api.nvim_buf_is_valid(bufnr) then
+    return nil
+  end
+
+  vim.api.nvim_buf_clear_namespace(bufnr, M.ns, 0, -1)
+
+  if type(text) ~= "string" or text == "" then
+    return nil
+  end
+
+  local line_count = vim.api.nvim_buf_line_count(bufnr)
+  if row < 0 or row >= line_count then
+    return nil
+  end
+
+  local buf_line = vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1] or ""
+  local clamped_col = math.max(0, math.min(col, #buf_line))
+
+  local lines = vim.split(text, "\n", { plain = true })
+  local first_line = lines[1] or ""
+
+  local ext_opts = {
+    hl_mode = "combine",
+  }
+
+  if first_line ~= "" then
+    ext_opts.virt_text = { { first_line, "LoomGhost" } }
+    ext_opts.virt_text_pos = "inline"
+  end
+
+  if #lines > 1 then
+    local virt_lines = {}
+    for i = 2, #lines do
+      virt_lines[#virt_lines + 1] = { { lines[i], "LoomGhost" } }
+    end
+    ext_opts.virt_lines = virt_lines
+  end
+
+  if not ext_opts.virt_text and not ext_opts.virt_lines then
+    return nil
+  end
+
+  return vim.api.nvim_buf_set_extmark(bufnr, M.ns, row, clamped_col, ext_opts)
+end
+
+--- Build FIM-style completion messages from cursor context.
+---@param ctx table
+---@return table[]
+function M._build_messages(ctx)
+  local filepath = (type(ctx.filepath) == "string" and ctx.filepath ~= "") and ctx.filepath or "unnamed"
+  local filetype = (type(ctx.filetype) == "string" and ctx.filetype ~= "") and ctx.filetype or "text"
+  local user_content = string.format(
+    "File: %s (%s)\nComplete the code at `<|cursor|>`:\n\n%s<|cursor|>%s",
+    filepath,
+    filetype,
+    ctx.prefix or "",
+    ctx.suffix or ""
+  )
+
+  return {
+    { role = "system", content = SYSTEM_PROMPT },
+    { role = "user", content = user_content },
+  }
+end
+
+--- Return whether ghost-text autocomplete is currently enabled.
+---@return boolean
+function M.is_enabled()
+  if state.enabled ~= nil then
+    return state.enabled
+  end
+  local cfg = get_cfg()
+  return cfg.enabled ~= false
+end
+
+--- Enable ghost-text autocomplete.
+function M.enable()
+  state.enabled = true
+end
+
+--- Disable ghost-text autocomplete and clear any active suggestion/stream.
+function M.disable()
+  state.enabled = false
+  M.clear()
+end
+
+--- Toggle ghost-text autocomplete and return the new enabled state.
+---@return boolean
+function M.toggle()
+  if M.is_enabled() then
+    M.disable()
+    return false
+  end
+  M.enable()
+  return true
+end
+
+--- Return current ghost-text status: "disabled" | "idle" | "streaming" | "ready".
+---@return string
+function M.status()
+  if state.streaming then
+    return "streaming"
+  end
+  if M.has_suggestion() then
+    return "ready"
+  end
+  if not M.is_enabled() then
+    return "disabled"
+  end
+  return "idle"
+end
+
+--- Return true if a valid, non-empty suggestion is active for `bufnr` (default current buffer).
+---@param bufnr integer|nil
+---@return boolean
+function M.has_suggestion(bufnr)
+  local s = state.suggestion
+  if not s or type(s.text) ~= "string" or s.text == "" then
+    return false
+  end
+
+  local target = normalize_bufnr(bufnr)
+  if s.bufnr ~= target or not vim.api.nvim_buf_is_valid(s.bufnr) then
+    return false
+  end
+
+  if vim.api.nvim_buf_get_changedtick(s.bufnr) ~= s.changedtick then
+    return false
+  end
+
+  if target == vim.api.nvim_get_current_buf() then
+    local cur_row, cur_col = get_cursor()
+    local matches_cursor = (cur_row == s.cursor_row and cur_col == s.cursor_col)
+      or (cur_row == s.row and cur_col == s.col)
+    if not matches_cursor then
+      return false
+    end
+  end
+
+  return true
+end
+
+--- Return the active suggestion text for `bufnr`, or nil if none is active.
+---@param bufnr integer|nil
+---@return string|nil
+function M.get_suggestion(bufnr)
+  if not M.has_suggestion(bufnr) then
+    return nil
+  end
+  return state.suggestion.text
+end
+
+--- Cancel timers/streams, remove ghost extmarks, and reset suggestion state.
+---@param bufnr integer|nil
+function M.clear(bufnr)
+  stop_timer()
+  cancel_stream()
+
+  if state.suggestion and vim.api.nvim_buf_is_valid(state.suggestion.bufnr) then
+    clear_extmark(state.suggestion.bufnr)
+  end
+
+  if bufnr ~= nil then
+    local target = normalize_bufnr(bufnr)
+    if vim.api.nvim_buf_is_valid(target) then
+      clear_extmark(target)
+    end
+  else
+    local cur = vim.api.nvim_get_current_buf()
+    if vim.api.nvim_buf_is_valid(cur) then
+      clear_extmark(cur)
+    end
+  end
+
+  state.suggestion = nil
+  state.extmark_id = nil
+  state.last_accepted = nil
+end
+
+--- Dismiss the active ghost suggestion or cancel any in-flight completion request.
+---@return boolean dismissed
+function M.dismiss()
+  local had_active = state.suggestion ~= nil or state.streaming or state.timer ~= nil
+  M.clear()
+  return had_active
+end
+
+local function apply_chunk(s, chunk, rest)
+  local bufnr = s.bufnr
+  if not vim.api.nvim_buf_is_valid(bufnr) or not vim.bo[bufnr].modifiable then
+    M.clear(bufnr)
+    return false
+  end
+
+  clear_extmark(bufnr)
+
+  local line_count = vim.api.nvim_buf_line_count(bufnr)
+  local clamped_row = math.max(0, math.min(s.row, math.max(0, line_count - 1)))
+  local buf_line = vim.api.nvim_buf_get_lines(bufnr, clamped_row, clamped_row + 1, false)[1] or ""
+  local clamped_col = math.max(0, math.min(s.col, #buf_line))
+
+  local insert_lines = vim.split(chunk, "\n", { plain = true })
+
+  state.suppress_autocmds = true
+  local ok, err = pcall(
+    vim.api.nvim_buf_set_text,
+    bufnr,
+    clamped_row,
+    clamped_col,
+    clamped_row,
+    clamped_col,
+    insert_lines
+  )
+  if not ok then
+    state.suppress_autocmds = false
+    M.clear(bufnr)
+    error(err)
+  end
+
+  local new_row, new_col
+  if #insert_lines == 1 then
+    new_row = clamped_row
+    new_col = clamped_col + #insert_lines[1]
+  else
+    new_row = clamped_row + #insert_lines - 1
+    new_col = #insert_lines[#insert_lines]
+  end
+
+  if vim.api.nvim_get_current_buf() == bufnr then
+    pcall(vim.api.nvim_win_set_cursor, 0, { new_row + 1, new_col })
+  end
+
+  local actual_row, actual_col = new_row, new_col
+  if vim.api.nvim_get_current_buf() == bufnr then
+    actual_row, actual_col = get_cursor()
+  end
+  local new_tick = vim.api.nvim_buf_get_changedtick(bufnr)
+
+  if type(rest) == "string" and rest ~= "" then
+    state.suggestion = {
+      bufnr = bufnr,
+      row = new_row,
+      col = new_col,
+      cursor_row = actual_row,
+      cursor_col = actual_col,
+      changedtick = new_tick,
+      text = rest,
+      raw = rest,
+    }
+    state.last_accepted = nil
+    state.extmark_id = M._render(bufnr, new_row, new_col, rest)
+  else
+    state.suggestion = nil
+    state.extmark_id = nil
+    state.last_accepted = {
+      bufnr = bufnr,
+      changedtick = new_tick,
+      row = actual_row,
+      col = actual_col,
+    }
+  end
+
+  state.suppress_autocmds = false
+  return true
+end
+
+--- Accept the full active ghost suggestion.
+---@return boolean
+function M.accept()
+  if not M.has_suggestion() then
+    return false
+  end
+  local s = state.suggestion
+  stop_timer()
+  cancel_stream()
+  return apply_chunk(s, s.text, "")
+end
+
+--- Accept the next word chunk of the active ghost suggestion and re-render the rest.
+---@return boolean
+function M.accept_word()
+  if not M.has_suggestion() then
+    return false
+  end
+  local s = state.suggestion
+  stop_timer()
+  cancel_stream()
+
+  local chunk, rest = M._take_word(s.text)
+  if chunk == "" then
+    M.clear(s.bufnr)
+    return false
+  end
+  return apply_chunk(s, chunk, rest)
+end
+
+--- Accept the next line chunk of the active ghost suggestion and re-render the rest.
+---@return boolean
+function M.accept_line()
+  if not M.has_suggestion() then
+    return false
+  end
+  local s = state.suggestion
+  stop_timer()
+  cancel_stream()
+
+  local chunk, rest = M._take_line(s.text)
+  if chunk == "" then
+    M.clear(s.bufnr)
+    return false
+  end
+  return apply_chunk(s, chunk, rest)
+end
+
+--- Trigger an inline ghost-text completion request at the current cursor position.
+---@param opts table|nil { bufnr?, manual?, force?, max_tokens?, temperature?, model?, provider? }
+---@return boolean started
+function M.trigger(opts)
+  opts = opts or {}
+  local force = opts.force == true
+  local allow_when_disabled = force or opts.manual == true
+
+  if not allow_when_disabled and not M.is_enabled() then
+    return false
+  end
+
+  local bufnr = normalize_bufnr(opts.bufnr)
+  if not is_valid_buffer(bufnr, force) then
+    return false
+  end
+
+  stop_timer()
+  cancel_stream()
+  clear_extmark(bufnr)
+  state.suggestion = nil
+  state.last_accepted = nil
+
+  local cfg = get_cfg()
+  local context = require("loom.context")
+  local ctx = context.get_cursor_context(bufnr, {
+    max_prefix_lines = cfg.max_prefix_lines,
+    max_suffix_lines = cfg.max_suffix_lines,
+    row = opts.row,
+    col = opts.col,
+  })
+  if type(ctx) ~= "table" then
+    return false
+  end
+
+  local cursor_row, cursor_col = ctx.row, ctx.col
+  if bufnr == vim.api.nvim_get_current_buf() then
+    cursor_row, cursor_col = get_cursor()
+  end
+
+  local req_id = state.request_id
+  state.streaming = true
+
+  local raw_acc = ""
+  local cancelled_early = false
+
+  local function is_still_valid()
+    if req_id ~= state.request_id then
+      return false
+    end
+    if not allow_when_disabled and not M.is_enabled() then
+      return false
+    end
+    if not vim.api.nvim_buf_is_valid(ctx.bufnr) then
+      return false
+    end
+    if vim.api.nvim_get_current_buf() ~= ctx.bufnr then
+      return false
+    end
+    if vim.api.nvim_buf_get_changedtick(ctx.bufnr) ~= ctx.changedtick then
+      return false
+    end
+    local cur_row, cur_col = get_cursor()
+    if cur_row ~= cursor_row or cur_col ~= cursor_col then
+      return false
+    end
+    return true
+  end
+
+  local function invalidate_stream()
+    cancelled_early = true
+    cancel_stream()
+    clear_extmark(ctx.bufnr)
+    state.suggestion = nil
+  end
+
+  local function run_on_main(fn)
+    if vim.in_fast_event() then
+      vim.schedule(fn)
+    else
+      fn()
+    end
+  end
+
+  local messages = M._build_messages(ctx)
+  local req = {
+    role = "completion",
+    messages = messages,
+    max_tokens = opts.max_tokens or 256,
+    temperature = opts.temperature ~= nil and opts.temperature or 0.1,
+  }
+  if opts.model then
+    req.model = opts.model
+  end
+  if opts.provider then
+    req.provider = opts.provider
+  end
+
+  local providers = require("loom.providers")
+  local handle = providers.stream(req, {
+    on_token = function(token)
+      if type(token) ~= "string" or token == "" then
+        return
+      end
+      run_on_main(function()
+        if req_id ~= state.request_id then
+          return
+        end
+        if not is_still_valid() then
+          invalidate_stream()
+          return
+        end
+
+        raw_acc = raw_acc .. token
+        local cleaned = M._clean_completion(raw_acc, ctx)
+        if cleaned ~= "" then
+          state.suggestion = {
+            bufnr = ctx.bufnr,
+            row = ctx.row,
+            col = ctx.col,
+            cursor_row = cursor_row,
+            cursor_col = cursor_col,
+            changedtick = ctx.changedtick,
+            text = cleaned,
+            raw = raw_acc,
+          }
+          state.extmark_id = M._render(ctx.bufnr, ctx.row, ctx.col, cleaned)
+        else
+          state.suggestion = nil
+          clear_extmark(ctx.bufnr)
+        end
+      end)
+    end,
+
+    on_done = function(result)
+      run_on_main(function()
+        if req_id ~= state.request_id then
+          return
+        end
+        if not is_still_valid() then
+          invalidate_stream()
+          return
+        end
+
+        state.streaming = false
+        state.handle = nil
+
+        if raw_acc == "" and type(result) == "table" and type(result.content) == "string" then
+          raw_acc = result.content
+        end
+
+        local cleaned = M._clean_completion(raw_acc, ctx)
+        if cleaned ~= "" then
+          state.suggestion = {
+            bufnr = ctx.bufnr,
+            row = ctx.row,
+            col = ctx.col,
+            cursor_row = cursor_row,
+            cursor_col = cursor_col,
+            changedtick = ctx.changedtick,
+            text = cleaned,
+            raw = raw_acc,
+          }
+          state.extmark_id = M._render(ctx.bufnr, ctx.row, ctx.col, cleaned)
+        else
+          state.suggestion = nil
+          clear_extmark(ctx.bufnr)
+        end
+      end)
+    end,
+
+    on_error = function(err)
+      run_on_main(function()
+        if req_id ~= state.request_id then
+          return
+        end
+        state.streaming = false
+        state.handle = nil
+        state.suggestion = nil
+        clear_extmark(ctx.bufnr)
+
+        local root_cfg = config.get()
+        if type(root_cfg) == "table" and root_cfg.debug then
+          local msg = type(err) == "table" and err.message or tostring(err)
+          vim.notify("loom.ghost: " .. tostring(msg), vim.log.levels.DEBUG)
+        end
+      end)
+    end,
+  })
+
+  if cancelled_early then
+    if type(handle) == "table" and type(handle.cancel) == "function" then
+      pcall(handle.cancel)
+    end
+    return false
+  end
+
+  if state.request_id == req_id and state.streaming then
+    state.handle = handle
+  end
+
+  return true
+end
+
+local function schedule_trigger(bufnr)
+  stop_timer()
+  if not M.is_enabled() or not is_valid_buffer(bufnr, false) then
+    return
+  end
+
+  local cfg = get_cfg()
+  local debounce_ms = tonumber(cfg.debounce_ms)
+  if debounce_ms == nil or debounce_ms < 0 then
+    debounce_ms = 300
+  end
+
+  local tick = vim.api.nvim_buf_get_changedtick(bufnr)
+  local row, col = get_cursor()
+  state.scheduled = {
+    bufnr = bufnr,
+    changedtick = tick,
+    row = row,
+    col = col,
+  }
+
+  local timer = uv.new_timer()
+  state.timer = timer
+  timer:start(
+    debounce_ms,
+    0,
+    vim.schedule_wrap(function()
+      if state.timer ~= timer then
+        return
+      end
+      stop_timer()
+
+      if not M.is_enabled() then
+        return
+      end
+      if not vim.api.nvim_buf_is_valid(bufnr) or vim.api.nvim_get_current_buf() ~= bufnr then
+        return
+      end
+      if not is_valid_buffer(bufnr, false) then
+        return
+      end
+
+      local mode = vim.api.nvim_get_mode().mode
+      if not mode:match("^i") then
+        return
+      end
+
+      local cur_tick = vim.api.nvim_buf_get_changedtick(bufnr)
+      local cur_row, cur_col = get_cursor()
+      if cur_tick ~= tick or cur_row ~= row or cur_col ~= col then
+        return
+      end
+
+      M.trigger()
+    end)
+  )
+end
+
+local function clear_keymaps()
+  for _, lhs in ipairs(state.mapped_keys) do
+    pcall(vim.keymap.del, "i", lhs)
+  end
+  state.mapped_keys = {}
+end
+
+local function register_keymaps(keymaps)
+  clear_keymaps()
+  if type(keymaps) ~= "table" then
+    return
+  end
+
+  local function track(lhs)
+    state.mapped_keys[#state.mapped_keys + 1] = lhs
+  end
+
+  if type(keymaps.accept) == "string" and keymaps.accept ~= "" then
+    local lhs = keymaps.accept
+    vim.keymap.set("i", lhs, function()
+      if M.has_suggestion() then
+        return "<Cmd>lua require('loom.ghost').accept()<CR>"
+      end
+      return lhs
+    end, {
+      expr = true,
+      replace_keycodes = true,
+      silent = true,
+      desc = "Loom: accept ghost suggestion",
+    })
+    track(lhs)
+  end
+
+  if type(keymaps.accept_word) == "string" and keymaps.accept_word ~= "" then
+    local lhs = keymaps.accept_word
+    vim.keymap.set("i", lhs, function()
+      if M.has_suggestion() then
+        return "<Cmd>lua require('loom.ghost').accept_word()<CR>"
+      end
+      return lhs
+    end, {
+      expr = true,
+      replace_keycodes = true,
+      silent = true,
+      desc = "Loom: accept next word of ghost suggestion",
+    })
+    track(lhs)
+  end
+
+  if type(keymaps.accept_line) == "string" and keymaps.accept_line ~= "" then
+    local lhs = keymaps.accept_line
+    vim.keymap.set("i", lhs, function()
+      if M.has_suggestion() then
+        return "<Cmd>lua require('loom.ghost').accept_line()<CR>"
+      end
+      return lhs
+    end, {
+      expr = true,
+      replace_keycodes = true,
+      silent = true,
+      desc = "Loom: accept next line of ghost suggestion",
+    })
+    track(lhs)
+  end
+
+  if type(keymaps.dismiss) == "string" and keymaps.dismiss ~= "" then
+    local lhs = keymaps.dismiss
+    vim.keymap.set("i", lhs, function()
+      if M.has_suggestion() or state.streaming or state.timer ~= nil then
+        return "<Cmd>lua require('loom.ghost').dismiss()<CR>"
+      end
+      return lhs
+    end, {
+      expr = true,
+      replace_keycodes = true,
+      silent = true,
+      desc = "Loom: dismiss ghost suggestion",
+    })
+    track(lhs)
+  end
+
+  if type(keymaps.trigger) == "string" and keymaps.trigger ~= "" then
+    local lhs = keymaps.trigger
+    vim.keymap.set("i", lhs, function()
+      M.trigger({ manual = true })
+    end, {
+      silent = true,
+      desc = "Loom: trigger ghost completion",
+    })
+    track(lhs)
+  end
+end
+
+--- Setup ghost-text autocmds and insert-mode keymaps.
+---@param opts table|nil Optional overrides on top of `config.get().ghost`
+function M.setup(opts)
+  M.clear()
+  state.opts = type(opts) == "table" and vim.deepcopy(opts) or {}
+
+  local cfg = get_cfg()
+  state.enabled = cfg.enabled ~= false
+
+  local group = vim.api.nvim_create_augroup("LoomGhost", { clear = true })
+
+  vim.api.nvim_create_autocmd({ "InsertLeave", "BufLeave" }, {
+    group = group,
+    callback = function(ev)
+      M.clear(ev.buf)
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("TextChangedI", {
+    group = group,
+    callback = function(ev)
+      if state.suppress_autocmds then
+        return
+      end
+
+      local bufnr = ev.buf
+      if not vim.api.nvim_buf_is_valid(bufnr) or bufnr ~= vim.api.nvim_get_current_buf() then
+        return
+      end
+
+      local tick = vim.api.nvim_buf_get_changedtick(bufnr)
+      local row, col = get_cursor()
+
+      if is_same_pos(state.suggestion, bufnr, tick, row, col) then
+        return
+      end
+      if is_same_pos(state.last_accepted, bufnr, tick, row, col) then
+        return
+      end
+
+      M.clear(bufnr)
+      if M.is_enabled() and is_valid_buffer(bufnr, false) then
+        schedule_trigger(bufnr)
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("CursorMovedI", {
+    group = group,
+    callback = function(ev)
+      if state.suppress_autocmds then
+        return
+      end
+
+      local bufnr = ev.buf
+      if not vim.api.nvim_buf_is_valid(bufnr) or bufnr ~= vim.api.nvim_get_current_buf() then
+        return
+      end
+
+      local tick = vim.api.nvim_buf_get_changedtick(bufnr)
+      local row, col = get_cursor()
+
+      if is_same_pos(state.scheduled, bufnr, tick, row, col) then
+        return
+      end
+      if is_same_pos(state.suggestion, bufnr, tick, row, col) then
+        return
+      end
+      if is_same_pos(state.last_accepted, bufnr, tick, row, col) then
+        return
+      end
+
+      M.clear(bufnr)
+    end,
+  })
+
+  register_keymaps(cfg.keymaps)
+end
+
+return M
