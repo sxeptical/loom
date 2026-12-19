@@ -21,6 +21,8 @@ local function apply_highlights()
   vim.api.nvim_set_hl(0, "LoomDiffAdd", { link = "DiffAdd", default = true })
   vim.api.nvim_set_hl(0, "LoomDiffDelete", { link = "DiffDelete", default = true })
   vim.api.nvim_set_hl(0, "LoomStatus", { link = "StatusLine", default = true })
+  vim.api.nvim_set_hl(0, "LoomPromptBorder", { link = "FloatBorder", default = true })
+  vim.api.nvim_set_hl(0, "LoomPromptTitle", { link = "Title", default = true })
 end
 
 function M._setup_highlights()
@@ -41,6 +43,14 @@ local function get_ghost_status()
   return (cfg.ghost and cfg.ghost.enabled) and "idle" or "disabled"
 end
 
+local function get_edit_status()
+  local inline_edit = load_optional("loom.inline_edit")
+  if inline_edit and type(inline_edit.status) == "function" then
+    return inline_edit.status()
+  end
+  return "idle"
+end
+
 --- Return a concise single-line statusline string (safe to call from statusline/lualine).
 ---@return string
 function M.status()
@@ -50,13 +60,22 @@ function M.status()
   end
 
   local ghost_state = get_ghost_status()
+  local edit_state = get_edit_status()
   local key_state = provider.api_key and "configured" or "no-key"
+
+  local parts = {
+    "ghost:" .. tostring(ghost_state),
+  }
+  if edit_state == "streaming" or edit_state == "review" then
+    parts[#parts + 1] = "edit:" .. tostring(edit_state)
+  end
+  parts[#parts + 1] = "key:" .. key_state
+
   return string.format(
-    "loom: %s/%s [ghost:%s, key:%s]",
+    "loom: %s/%s [%s]",
     provider.name,
     tostring(provider.model),
-    tostring(ghost_state),
-    key_state
+    table.concat(parts, ", ")
   )
 end
 
@@ -87,6 +106,7 @@ function M.show_status()
     string.format("  base_url:         %s", tostring(provider.base_url)),
     string.format("  api_key:          %s", key_status),
     string.format("  ghost:            %s", tostring(get_ghost_status())),
+    string.format("  inline_edit:      %s", tostring(get_edit_status())),
   }
   local summary = table.concat(lines, "\n")
   vim.notify(summary, vim.log.levels.INFO)
@@ -173,6 +193,49 @@ function M._register_commands()
     desc = "Manually trigger inline ghost-text completion at cursor",
     force = true,
   })
+
+  vim.api.nvim_create_user_command("LoomEdit", function(cmd_opts)
+    local inline_edit = require("loom.inline_edit")
+    local prompt = vim.trim(cmd_opts.args or "")
+    if prompt ~= "" then
+      inline_edit.run({
+        start_line = cmd_opts.line1,
+        end_line = cmd_opts.line2,
+        prompt = prompt,
+      })
+    else
+      inline_edit.open_prompt({
+        start_line = cmd_opts.line1,
+        end_line = cmd_opts.line2,
+      })
+    end
+  end, {
+    range = true,
+    nargs = "*",
+    desc = "Inline prompt-to-edit on the current line or visual range",
+    force = true,
+  })
+
+  vim.api.nvim_create_user_command("LoomAccept", function()
+    require("loom.inline_edit").accept()
+  end, {
+    desc = "Accept the active inline edit diff in the current buffer",
+    force = true,
+  })
+
+  vim.api.nvim_create_user_command("LoomReject", function()
+    require("loom.inline_edit").reject()
+  end, {
+    desc = "Reject the active inline edit diff and restore original lines",
+    force = true,
+  })
+
+  vim.api.nvim_create_user_command("LoomRefine", function()
+    require("loom.inline_edit").refine()
+  end, {
+    desc = "Refine the active inline edit with a follow-up prompt",
+    force = true,
+  })
 end
 
 --- Initialize loom.nvim with optional user configuration overrides.
@@ -186,6 +249,11 @@ function M.setup(opts)
   local ghost = load_optional("loom.ghost")
   if ghost and type(ghost.setup) == "function" then
     ghost.setup()
+  end
+
+  local inline_edit = load_optional("loom.inline_edit")
+  if inline_edit and type(inline_edit.setup) == "function" then
+    inline_edit.setup()
   end
 
   M._setup_done = true
