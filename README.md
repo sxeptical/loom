@@ -22,7 +22,10 @@ Preconfigured out of the box for **OpenCode Go** (`kimi-k3` + `glm-5.3-flash`), 
 
 `loom` defaults to **OpenCode Go** (`https://opencode.ai/inference/go/openai/v1`), using `kimi-k3` for edits/agent chat and `glm-5.3-flash` for low-latency inline ghost completions.
 
-1. Export your OpenCode API key:
+1. Authenticate with OpenCode Go using any of:
+   - **Inside Neovim**: run `:LoomAuth` (saves your key locally to `stdpath("data")/loom/auth.json` with `0600` permissions).
+   - **OpenCode CLI**: if you are already logged in via the OpenCode CLI (`~/.local/share/opencode/auth.json`), `loom` auto-detects it for `opencode_go` with zero extra setup.
+   - **Environment variable**:
 
 ```sh
 export OPENCODE_API_KEY="your-opencode-api-key"
@@ -86,7 +89,24 @@ require("loom").setup({})
 
 ## Configuration & Providers
 
-Calling `require("loom").setup(opts)` deep-merges your overrides onto the defaults below. Each provider resolves its API key from `api_key` (a string or `function() return "..." end`) first, falling back to `vim.env[api_key_env]`. Localhost endpoints (`localhost`, `127.0.0.1`, `0.0.0.0`, `[::1]`, `*.local`) do not require an API key.
+Calling `require("loom").setup(opts)` deep-merges your overrides onto the defaults below. Localhost endpoints (`localhost`, `127.0.0.1`, `0.0.0.0`, `[::1]`, `*.local`) do not require an API key.
+
+### Authentication & API Key Resolution
+
+`loom` resolves a provider's API key in the following precedence order:
+
+1. **Explicit config (`config`)** — `providers.<name>.api_key` (a `function()` returning a key, or a string).
+2. **Environment variable (`env`)** — `vim.env[providers.<name>.api_key_env]`.
+3. **Local `loom` auth file (`auth_file`)** — saved via `:LoomAuth` at `stdpath("data")/loom/auth.json` (parent directory `0700`, file `0600`; override path with `auth_file`).
+4. **OpenCode CLI fallback (`opencode_cli`)** — for `opencode_go`, automatically reads `$XDG_DATA_HOME/opencode/auth.json` (default `~/.local/share/opencode/auth.json`; override path with `opencode_auth_file`).
+
+Manage local credentials directly from Neovim without putting secrets in your dotfiles:
+
+- `:LoomAuth` — pick a configured provider via `vim.ui.select` and enter the key securely via `inputsecret()`.
+- `:LoomAuth <provider>` — prompt for and store a key for `<provider>`.
+- `:LoomAuth status` — show each provider's auth status and source (`config`, `env`, `auth_file`, `opencode_cli`) without ever printing raw keys.
+- `:LoomAuth logout [provider]` — remove the stored key for `[provider]` (defaults to the active provider).
+- `:LoomAuth clear [provider|all]` — remove a provider's stored key, or `all` to clear every entry in `auth.json`.
 
 ### OpenCode Go (default)
 
@@ -240,6 +260,8 @@ require("loom").setup({
     },
   },
   timeout_ms = 60000,
+  auth_file = nil,          -- defaults to stdpath("data")/loom/auth.json
+  opencode_auth_file = nil, -- defaults to $XDG_DATA_HOME/opencode/auth.json
   debug = false,
 })
 ```
@@ -250,8 +272,9 @@ require("loom").setup({
 
 | Command | Arguments | Description |
 | --- | --- | --- |
+| `:LoomAuth` | `[provider\|status\|logout\|clear] [provider\|all]` | Manage locally stored API keys (`0600` `auth.json`), check auth status (`status`), or remove keys (`logout`/`clear`). |
 | `:LoomModels` | `[chat\|completion\|all]` | Fetch available models from the active provider and switch via `vim.ui.select` (defaults to `chat`). |
-| `:LoomStatus` | — | Display active provider, adapter, models, base URL, API key status, and subsystem states. |
+| `:LoomStatus` | — | Display active provider, adapter, models, base URL, API key status & source, and subsystem states. |
 | `:LoomToggleGhost` | — | Toggle inline ghost-text autocomplete on or off. |
 | `:LoomComplete` | — | Manually trigger inline ghost-text completion at the cursor. |
 | `:LoomEdit` | `[range] [prompt]` | Run inline prompt-to-edit on the current line or visual range; opens the floating prompt if `[prompt]` is omitted. |

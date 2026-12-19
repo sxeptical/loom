@@ -96,6 +96,8 @@ inherit the defaults shown below:
         },
       },
       timeout_ms = 60000,
+      auth_file = nil,
+      opencode_auth_file = nil,
       debug = false,
     })
 <
@@ -122,8 +124,21 @@ Each provider entry accepts:
   - `completion_model`: Fast model for inline ghost-text completions.
   - `timeout_ms`: Optional per-provider request timeout override.
 
+Authentication & Key Resolution~                                  *loom-auth*
+  For every provider, API keys are resolved in order:
+    1. `config`: explicit `api_key` (function or string).
+    2. `env`: environment variable named by `api_key_env`.
+    3. `auth_file`: key stored locally via |:LoomAuth| in
+       `stdpath("data")/loom/auth.json` (created with `0700` directory and
+       `0600` file permissions; override with top-level `auth_file`).
+    4. `opencode_cli`: for `opencode_go`, auto-detected from OpenCode CLI's
+       `$XDG_DATA_HOME/opencode/auth.json` (default
+       `~/.local/share/opencode/auth.json`; override with
+       `opencode_auth_file`).
+
 OpenCode Go (default)~
-  Set `OPENCODE_API_KEY` in your environment. Default endpoints:
+  Authenticate via |:LoomAuth|, an existing OpenCode CLI login, or by
+  exporting `OPENCODE_API_KEY`. Default endpoints:
     base_url   = "https://opencode.ai/inference/go/openai/v1"
     models_url = "https://opencode.ai/inference/go/v1/models"
   Default models: `kimi-k3` (chat/edit) and `glm-5.3-flash` (completion).
@@ -162,6 +177,19 @@ Local Ollama~
 ==============================================================================
 4. COMMANDS                                                    *loom-commands*
 
+                                                                   *:LoomAuth*
+:LoomAuth [provider|status|logout|clear] [provider|all]
+    Manage locally stored provider API keys in `auth.json` (`0600` perms):
+    - `:LoomAuth` prompts to select a provider and enter a key via
+      `inputsecret()`.
+    - `:LoomAuth <provider>` prompts for and saves a key for `<provider>`.
+    - `:LoomAuth status` displays each provider's auth status and source
+      (`config`, `env`, `auth_file`, `opencode_cli`) without showing keys.
+    - `:LoomAuth logout [provider]` removes the stored key for `[provider]`
+      (defaults to the active provider).
+    - `:LoomAuth clear [provider|all]` removes a provider's stored key, or
+      `all` to clear every entry in `auth.json`.
+
                                                                  *:LoomModels*
 :LoomModels [role]
     Fetch available models from the active provider and open `vim.ui.select`
@@ -171,7 +199,7 @@ Local Ollama~
                                                                  *:LoomStatus*
 :LoomStatus
     Display detailed provider, adapter, model, completion model, base URL, API
-    key status, and ghost/inline_edit/agent states via `vim.notify`.
+    key status/source, and ghost/inline_edit/agent states via `vim.notify`.
 
                                                             *:LoomToggleGhost*
 :LoomToggleGhost

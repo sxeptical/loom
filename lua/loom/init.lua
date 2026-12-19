@@ -103,11 +103,15 @@ function M.show_status()
 
   local key_status
   if provider.api_key then
-    key_status = "configured"
+    if provider.api_key_source then
+      key_status = string.format("configured (%s)", provider.api_key_source)
+    else
+      key_status = "configured"
+    end
   elseif provider.api_key_env then
-    key_status = string.format("missing (%s)", provider.api_key_env)
+    key_status = string.format("missing (%s; run :LoomAuth)", provider.api_key_env)
   else
-    key_status = "none"
+    key_status = "none (run :LoomAuth)"
   end
 
   local lines = {
@@ -168,6 +172,94 @@ function M.select_model(role)
 end
 
 function M._register_commands()
+  vim.api.nvim_create_user_command("LoomAuth", function(cmd_opts)
+    local auth = require("loom.auth")
+    local fargs = cmd_opts.fargs or {}
+    local sub = fargs[1]
+
+    if not sub or sub == "" then
+      auth.prompt_set()
+      return
+    end
+
+    if sub == "status" then
+      auth.show_status()
+      return
+    end
+
+    if sub == "logout" or sub == "clear" then
+      local target = fargs[2]
+      if target == "all" then
+        local ok, err = auth.clear()
+        if not ok then
+          vim.notify(err or "loom: failed to clear stored API keys", vim.log.levels.ERROR)
+          return
+        end
+        vim.notify("loom: cleared all stored API keys", vim.log.levels.INFO)
+        return
+      end
+
+      local provider_name = (type(target) == "string" and target ~= "") and target or config.get().provider
+      local ok, err = auth.delete(provider_name)
+      if not ok then
+        vim.notify(err or "loom: failed to remove stored API key", vim.log.levels.ERROR)
+        return
+      end
+      vim.notify(
+        string.format("loom: removed stored API key for %s", tostring(provider_name)),
+        vim.log.levels.INFO
+      )
+      return
+    end
+
+    auth.prompt_set(sub)
+  end, {
+    nargs = "*",
+    complete = function(arg_lead, cmd_line, cursor_pos)
+      local before_cursor = (cmd_line or ""):sub(1, cursor_pos or #(cmd_line or ""))
+      local tokens = vim.split(before_cursor, "%s+", { trimempty = true })
+      local ends_with_space = before_cursor:match("%s$") ~= nil
+      local arg_index = ends_with_space and #tokens or (#tokens - 1)
+
+      local cfg = config.get()
+      local provider_names = {}
+      for name, def in pairs(cfg.providers or {}) do
+        if type(def) == "table" then
+          provider_names[#provider_names + 1] = name
+        end
+      end
+      table.sort(provider_names)
+
+      local candidates = {}
+      if arg_index <= 1 then
+        candidates = { "status", "logout", "clear" }
+        for _, name in ipairs(provider_names) do
+          candidates[#candidates + 1] = name
+        end
+      elseif arg_index == 2 then
+        local first = tokens[2]
+        if first == "logout" then
+          for _, name in ipairs(provider_names) do
+            candidates[#candidates + 1] = name
+          end
+          candidates[#candidates + 1] = "all"
+        elseif first == "clear" then
+          candidates[#candidates + 1] = "all"
+          for _, name in ipairs(provider_names) do
+            candidates[#candidates + 1] = name
+          end
+        end
+      end
+
+      local lead = arg_lead or ""
+      return vim.tbl_filter(function(item)
+        return vim.startswith(item, lead)
+      end, candidates)
+    end,
+    desc = "Manage locally stored API keys (:LoomAuth [provider|status|logout|clear])",
+    force = true,
+  })
+
   vim.api.nvim_create_user_command("LoomStatus", function()
     M.show_status()
   end, {

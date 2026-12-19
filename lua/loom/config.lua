@@ -61,6 +61,8 @@ M.defaults = {
     },
   },
   timeout_ms = 60000,
+  auth_file = nil,
+  opencode_auth_file = nil,
   debug = false,
 }
 
@@ -81,7 +83,9 @@ function M.get()
 end
 
 --- Resolve a provider configuration by name (defaults to active provider).
---- Resolves `api_key` from explicit string, function, or `vim.env[cfg.api_key_env]`.
+--- Resolves `api_key` in order: explicit `api_key` (function/string),
+--- `vim.env[cfg.api_key_env]`, local `loom` auth file, and OpenCode CLI
+--- auth file fallback (for `opencode_go`).
 ---@param name string|nil
 ---@return table|nil, string|nil
 function M.get_provider(name)
@@ -102,23 +106,39 @@ function M.get_provider(name)
   end
 
   local api_key = nil
+  local api_key_source = nil
   if type(raw.api_key) == "function" then
     local ok, val = pcall(raw.api_key)
     if ok and type(val) == "string" and val ~= "" then
       api_key = val
+      api_key_source = "config"
     end
   elseif type(raw.api_key) == "string" and raw.api_key ~= "" then
     api_key = raw.api_key
+    api_key_source = "config"
   end
 
   if not api_key and type(raw.api_key_env) == "string" and raw.api_key_env ~= "" then
     local env_val = vim.env[raw.api_key_env]
     if type(env_val) == "string" and env_val ~= "" then
       api_key = env_val
+      api_key_source = "env"
+    end
+  end
+
+  if not api_key then
+    local ok_auth, auth = pcall(require, "loom.auth")
+    if ok_auth and type(auth) == "table" and type(auth.get) == "function" then
+      local stored_key, source = auth.get(provider_name)
+      if type(stored_key) == "string" and stored_key ~= "" then
+        api_key = stored_key
+        api_key_source = source
+      end
     end
   end
 
   resolved.api_key = api_key
+  resolved.api_key_source = api_key_source
   if resolved.timeout_ms == nil then
     resolved.timeout_ms = state.timeout_ms
   end
