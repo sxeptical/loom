@@ -99,15 +99,34 @@ local function clear_status(bufnr)
   end
 end
 
+local function clear_review_bar(bufnr)
+  local review_bar = load_optional("loom.ui.review_bar")
+  if review_bar and type(review_bar.close) == "function" then
+    pcall(review_bar.close, bufnr)
+  end
+end
+
 local function get_review_keymaps()
   local cfg = config.get()
   local km = (type(cfg) == "table" and type(cfg.inline_edit) == "table" and type(cfg.inline_edit.keymaps) == "table")
       and cfg.inline_edit.keymaps
     or {}
+  local accept = km.accept
+  if accept == nil then
+    accept = "ga"
+  end
+  local reject = km.reject
+  if reject == nil then
+    reject = "gr"
+  end
+  local refine = km.refine
+  if refine == nil then
+    refine = "gf"
+  end
   return {
-    accept = km.accept ~= nil and km.accept or "ga",
-    reject = km.reject ~= nil and km.reject or "gr",
-    refine = km.refine ~= nil and km.refine or "gf",
+    accept = accept,
+    reject = reject,
+    refine = refine,
   }
 end
 
@@ -388,6 +407,7 @@ function M.start_session(bufnr, opts)
         sessions[bufnr] = nil
         cancel_stream(s)
         clear_status(bufnr)
+        clear_review_bar(bufnr)
         clear_augroup(s)
       end
     end,
@@ -469,6 +489,17 @@ function M.finish_streaming(bufnr)
     })
   end
 
+  local review_bar = load_optional("loom.ui.review_bar")
+  if review_bar and type(review_bar.show) == "function" then
+    pcall(review_bar.show, bufnr, {
+      start_line = session.start_line,
+      end_line = session.current_end_line,
+      accept_key = km.accept,
+      reject_key = km.reject,
+      refine_key = km.refine,
+    })
+  end
+
   attach_review_keymaps(bufnr, session)
   return true
 end
@@ -492,6 +523,7 @@ function M.accept(bufnr)
     restore_review_keymaps(bufnr, session)
   end
   clear_status(bufnr)
+  clear_review_bar(bufnr)
 
   if type(session.on_accept) == "function" then
     session.on_accept(session)
@@ -529,6 +561,7 @@ function M.reject(bufnr)
     restore_review_keymaps(bufnr, session)
   end
   clear_status(bufnr)
+  clear_review_bar(bufnr)
 
   if type(session.on_reject) == "function" then
     session.on_reject(session)
@@ -574,6 +607,10 @@ function M.clear_all()
   end
   for _, bufnr in ipairs(bufs) do
     M.reject(bufnr)
+  end
+  local review_bar = load_optional("loom.ui.review_bar")
+  if review_bar and type(review_bar.close_all) == "function" then
+    pcall(review_bar.close_all)
   end
 end
 

@@ -1,6 +1,7 @@
 local diff = require("loom.diff")
 local config = require("loom.config")
 local status = require("loom.ui.status")
+local review_bar = require("loom.ui.review_bar")
 
 describe("loom.diff", function()
   local created_bufs = {}
@@ -20,11 +21,13 @@ describe("loom.diff", function()
     config.setup({ state_file = false })
     diff.clear_all()
     status.clear_all()
+    review_bar.close_all()
   end)
 
   after_each(function()
     diff.clear_all()
     status.clear_all()
+    review_bar.close_all()
     for _, buf in ipairs(created_bufs) do
       if vim.api.nvim_buf_is_valid(buf) then
         pcall(vim.api.nvim_buf_delete, buf, { force = true })
@@ -203,5 +206,75 @@ describe("loom.diff", function()
     assert_eq(after_gr.rhs, ":echo 'prior gr'<CR>")
     assert_eq(after_gr.desc, "prior gr")
     assert_eq(next(after_gf), nil)
+  end)
+
+  it("opens floating review_bar on finish_streaming at line 1 and cleans it up on accept, reject, clear_all, and BufWipeout", function()
+    local orig_win = vim.api.nvim_get_current_win()
+
+    -- 1. finish_streaming (start_line = 1) -> accept closes review_bar
+    local buf1 = make_buf({ "def fibonacci(n):", "  pass" })
+    vim.api.nvim_win_set_buf(orig_win, buf1)
+
+    diff.start_session(buf1, { start_line = 1, end_line = 2 })
+    diff.update_lines(buf1, { "def fibonacci(n):", "  return n if n <= 1 else fibonacci(n - 1) + fibonacci(n - 2)" })
+    assert_eq(diff.finish_streaming(buf1), true)
+
+    local bar1 = review_bar.get(buf1)
+    assert_truthy(bar1)
+    assert_truthy(vim.api.nvim_win_is_valid(bar1.win))
+    assert_eq(vim.api.nvim_get_current_win(), orig_win)
+    local cfg1 = vim.api.nvim_win_get_config(bar1.win)
+    assert_eq(cfg1.focusable, false)
+    assert_truthy(cfg1.row >= 0)
+    assert_truthy(cfg1.col >= 0)
+    assert_match(bar1.text, "Yes %[ga%]")
+    assert_match(bar1.text, "No %[gr%]")
+    assert_match(bar1.text, "Refine %[gf%]")
+
+    assert_eq(diff.accept(buf1), true)
+    assert_nil(review_bar.get(buf1))
+    assert_eq(vim.api.nvim_win_is_valid(bar1.win), false)
+
+    -- 2. finish_streaming -> reject closes review_bar
+    local buf2 = make_buf({ "line 1" })
+    vim.api.nvim_win_set_buf(orig_win, buf2)
+    diff.start_session(buf2, { start_line = 1, end_line = 1 })
+    diff.update_lines(buf2, { "updated line 1" })
+    assert_eq(diff.finish_streaming(buf2), true)
+    local bar2 = review_bar.get(buf2)
+    assert_truthy(bar2)
+
+    assert_eq(diff.reject(buf2), true)
+    assert_nil(review_bar.get(buf2))
+    assert_eq(vim.api.nvim_win_is_valid(bar2.win), false)
+
+    -- 3. finish_streaming -> clear_all closes review_bar
+    local buf3 = make_buf({ "alpha" })
+    vim.api.nvim_win_set_buf(orig_win, buf3)
+    diff.start_session(buf3, { start_line = 1, end_line = 1 })
+    diff.update_lines(buf3, { "beta" })
+    assert_eq(diff.finish_streaming(buf3), true)
+    local bar3 = review_bar.get(buf3)
+    assert_truthy(bar3)
+
+    diff.clear_all()
+    assert_nil(review_bar.get(buf3))
+    assert_eq(vim.api.nvim_win_is_valid(bar3.win), false)
+
+    -- 4. finish_streaming -> BufWipeout closes review_bar
+    local buf4 = make_buf({ "wiped" })
+    vim.api.nvim_win_set_buf(orig_win, buf4)
+    diff.start_session(buf4, { start_line = 1, end_line = 1 })
+    diff.update_lines(buf4, { "wiped updated" })
+    assert_eq(diff.finish_streaming(buf4), true)
+    local bar4 = review_bar.get(buf4)
+    assert_truthy(bar4)
+
+    vim.api.nvim_buf_delete(buf4, { force = true })
+    vim.wait(20, function()
+      return review_bar.get(buf4) == nil and not vim.api.nvim_win_is_valid(bar4.win)
+    end, 5)
+    assert_nil(review_bar.get(buf4))
+    assert_eq(vim.api.nvim_win_is_valid(bar4.win), false)
   end)
 end)

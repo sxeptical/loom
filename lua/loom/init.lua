@@ -27,6 +27,9 @@ local function apply_highlights()
   vim.api.nvim_set_hl(0, "LoomActiveBadge", { link = "DiagnosticOk", default = true })
   vim.api.nvim_set_hl(0, "LoomPickerFilter", { link = "Search", default = true })
   vim.api.nvim_set_hl(0, "LoomSelection", { link = "Visual", default = true })
+  vim.api.nvim_set_hl(0, "LoomReviewAccept", { link = "DiagnosticOk", default = true })
+  vim.api.nvim_set_hl(0, "LoomReviewReject", { link = "DiagnosticError", default = true })
+  vim.api.nvim_set_hl(0, "LoomReviewRefine", { link = "DiagnosticInfo", default = true })
 end
 
 function M._setup_highlights()

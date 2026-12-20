@@ -1,5 +1,7 @@
 local prompt = require("loom.ui.prompt")
 local status = require("loom.ui.status")
+local review_bar = require("loom.ui.review_bar")
+local config = require("loom.config")
 
 describe("loom.ui", function()
   local created_bufs = {}
@@ -12,11 +14,14 @@ describe("loom.ui", function()
   end
 
   before_each(function()
+    config.setup({ state_file = false })
     prompt._clear_history()
     status.clear_all()
+    review_bar.close_all()
   end)
 
   after_each(function()
+    review_bar.close_all()
     status.clear_all()
     prompt._clear_history()
     for _, buf in ipairs(created_bufs) do
@@ -25,6 +30,7 @@ describe("loom.ui", function()
       end
     end
     created_bufs = {}
+    config.setup({ state_file = false })
   end)
 
   describe("loom.ui.prompt", function()
@@ -187,6 +193,137 @@ describe("loom.ui", function()
       status.clear_all()
       assert_nil(status.get(buf2))
       assert_eq(#vim.api.nvim_buf_get_extmarks(buf2, status.ns, 0, -1, {}), 0)
+    end)
+  end)
+
+  describe("loom.ui.review_bar", function()
+    it("opens a non-focusable floating bar with Yes/No/Refine pills and highlight extmarks without stealing focus", function()
+      local buf = make_buf({ "def fibonacci(n):", "  return n" })
+      local orig_win = vim.api.nvim_get_current_win()
+      vim.api.nvim_win_set_buf(orig_win, buf)
+
+      local info = review_bar.show(buf, { start_line = 1, end_line = 2 })
+      assert_truthy(info)
+      assert_truthy(vim.api.nvim_buf_is_valid(info.buf))
+      assert_truthy(vim.api.nvim_win_is_valid(info.win))
+      assert_eq(vim.api.nvim_get_current_win(), orig_win)
+
+      local win_cfg = vim.api.nvim_win_get_config(info.win)
+      assert_eq(win_cfg.focusable, false)
+      assert_eq(win_cfg.relative, "win")
+      assert_eq(win_cfg.win, orig_win)
+      assert_truthy(win_cfg.row >= 0)
+      assert_truthy(win_cfg.col >= 0)
+
+      assert_eq(vim.bo[info.buf].buftype, "nofile")
+      assert_eq(vim.bo[info.buf].bufhidden, "wipe")
+      assert_eq(vim.bo[info.buf].modifiable, false)
+      assert_eq(vim.bo[info.buf].filetype, "loom-review-bar")
+
+      local line = vim.api.nvim_buf_get_lines(info.buf, 0, 1, false)[1]
+      assert_eq(line, info.text)
+      assert_match(line, "Yes %[ga%]")
+      assert_match(line, "No %[gr%]")
+      assert_match(line, "Refine %[gf%]")
+
+      local marks = vim.api.nvim_buf_get_extmarks(info.buf, review_bar.ns, 0, -1, { details = true })
+      local hl_texts = {}
+      for _, m in ipairs(marks) do
+        local start_col = m[3]
+        local end_col = m[4].end_col
+        local hl = m[4].hl_group
+        hl_texts[hl] = hl_texts[hl] or {}
+        table.insert(hl_texts[hl], line:sub(start_col + 1, end_col))
+      end
+      assert_truthy(hl_texts.LoomReviewAccept)
+      assert_match(hl_texts.LoomReviewAccept[1], "Yes %[ga%]")
+      assert_truthy(hl_texts.LoomReviewReject)
+      assert_match(hl_texts.LoomReviewReject[1], "No %[gr%]")
+      assert_truthy(hl_texts.LoomReviewRefine)
+      assert_match(hl_texts.LoomReviewRefine[1], "Refine %[gf%]")
+      assert_eq(#(hl_texts.Comment or {}), 2)
+
+      local snap = review_bar.get(buf)
+      assert_truthy(snap)
+      assert_eq(snap.win, info.win)
+      assert_eq(snap.buf, info.buf)
+
+      review_bar.close(buf)
+      assert_nil(review_bar.get(buf))
+      assert_eq(vim.api.nvim_win_is_valid(info.win), false)
+      assert_eq(vim.api.nvim_buf_is_valid(info.buf), false)
+    end)
+
+    it("respects custom keymaps, omits disabled Refine pill, and replaces existing bar for the same buffer", function()
+      local buf = make_buf({ "local x = 1" })
+      local orig_win = vim.api.nvim_get_current_win()
+      vim.api.nvim_win_set_buf(orig_win, buf)
+
+      config.setup({
+        state_file = false,
+        inline_edit = {
+          keymaps = {
+            accept = "<leader>y",
+            reject = "<leader>n",
+            refine = "<leader>r",
+          },
+        },
+      })
+
+      local first = review_bar.show(buf, { start_line = 1 })
+      assert_truthy(first)
+      assert_match(first.text, "Yes %[<leader>y%]")
+      assert_match(first.text, "No %[<leader>n%]")
+      assert_match(first.text, "Refine %[<leader>r%]")
+
+      -- Explicit opts override config and refine_key = false omits Refine pill
+      local second = review_bar.show(buf, {
+        start_line = 1,
+        accept_key = "gy",
+        reject_key = "gn",
+        refine_key = false,
+      })
+      assert_truthy(second)
+      assert_eq(vim.api.nvim_win_is_valid(first.win), false)
+      assert_match(second.text, "Yes %[gy%]")
+      assert_match(second.text, "No %[gn%]")
+      assert_nil(second.text:find("Refine", 1, true))
+
+      local marks = vim.api.nvim_buf_get_extmarks(second.buf, review_bar.ns, 0, -1, { details = true })
+      local hls = {}
+      for _, m in ipairs(marks) do
+        hls[m[4].hl_group] = true
+      end
+      assert_eq(hls.LoomReviewAccept, true)
+      assert_eq(hls.LoomReviewReject, true)
+      assert_nil(hls.LoomReviewRefine)
+    end)
+
+    it("returns nil when buffer is not visible in any window and cleans up on BufWipeout and close_all", function()
+      local hidden_buf = make_buf({ "not shown" })
+      assert_nil(review_bar.show(hidden_buf, { start_line = 1 }))
+      assert_nil(review_bar.get(hidden_buf))
+
+      local buf1 = make_buf({ "line 1" })
+      local orig_win = vim.api.nvim_get_current_win()
+      vim.api.nvim_win_set_buf(orig_win, buf1)
+
+      local bar1 = review_bar.show(buf1, { start_line = 1 })
+      assert_truthy(bar1)
+      vim.api.nvim_buf_delete(buf1, { force = true })
+      vim.wait(20, function()
+        return review_bar.get(buf1) == nil and not vim.api.nvim_win_is_valid(bar1.win)
+      end, 5)
+      assert_nil(review_bar.get(buf1))
+      assert_eq(vim.api.nvim_win_is_valid(bar1.win), false)
+
+      local buf2 = make_buf({ "line 2" })
+      vim.api.nvim_win_set_buf(orig_win, buf2)
+      local bar2 = review_bar.show(buf2, { start_line = 1 })
+      assert_truthy(bar2)
+      review_bar.close_all()
+      assert_nil(review_bar.get(buf2))
+      assert_eq(vim.api.nvim_win_is_valid(bar2.win), false)
     end)
   end)
 end)
