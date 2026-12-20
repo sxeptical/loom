@@ -290,9 +290,9 @@ Ghost Text (Insert Mode)~
 Inline Edit & Diff Review~
   Diff review mappings are attached buffer-locally during streaming/review and
   prior buffer-local mappings are restored when the session finishes. When
-  streaming finishes, a non-focusable floating Yes/No review bar
-  (`✓ Yes [ga] | ✗ No [gr] | ↻ Refine [gf]`) stays anchored at the
-  top-right of the editor window until the diff is accepted or rejected.
+  streaming finishes, a color-coded inline review indicator
+  (`✓ Loom: Yes [ga] | ✗ No [gr] | ↻ Refine [gf]`) stays displayed above
+  the edited region until the diff is accepted or rejected.
 
     Key          Mode   Scope            Action
     --------------------------------------------------------------------------
@@ -390,9 +390,9 @@ All highlight groups are registered with `default = true` and refreshed on the
     `LoomActiveBadge`     DiagnosticOk     Active badge in `:LoomModels`
     `LoomPickerFilter`    Search           Matched filter in `:LoomModels`
     `LoomSelection`       Visual           Selected lines while prompt open
-    `LoomReviewAccept`    DiagnosticOk     `Yes` pill in floating review bar
-    `LoomReviewReject`    DiagnosticError  `No` pill in floating review bar
-    `LoomReviewRefine`    DiagnosticInfo   `Refine` pill in review bar
+    `LoomReviewAccept`    DiagnosticOk     `Yes` label in inline review status
+    `LoomReviewReject`    DiagnosticError  `No` label in inline review status
+    `LoomReviewRefine`    DiagnosticInfo   `Refine` label in inline review
     `LoomChatNormal`      NormalFloat      Agent chat & input pane background
     `LoomChatWinbar`      Title            Chat header & prompt winbar title
     `LoomChatUser`        Function         User header (`## You`) & key hints

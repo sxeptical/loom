@@ -194,6 +194,67 @@ describe("loom.ui", function()
       assert_nil(status.get(buf2))
       assert_eq(#vim.api.nvim_buf_get_extmarks(buf2, status.ns, 0, -1, {}), 0)
     end)
+
+    it("supports multi-chunk opts.chunks in show and update, concatenates status.get().text, and works cleanly on line 1", function()
+      local buf = make_buf({ "first line", "second line" })
+      local orig_win = vim.api.nvim_get_current_win()
+      vim.api.nvim_win_set_buf(orig_win, buf)
+
+      local initial_chunks = {
+        { "✓ Loom: ", "LoomStatus" },
+        { "Yes [ga]", "LoomReviewAccept" },
+        { " │ ", "Comment" },
+        { "✗ No [gr]", "LoomReviewReject" },
+      }
+      local id = status.show(buf, 0, { chunks = initial_chunks, spinner = false })
+      assert_truthy(id)
+
+      local snap1 = status.get(buf)
+      assert_truthy(snap1)
+      assert_eq(snap1.line, 0)
+      assert_eq(snap1.text, "✓ Loom: Yes [ga] │ ✗ No [gr]")
+      assert_eq(snap1.chunks, initial_chunks)
+      assert_eq(snap1.spinner, false)
+
+      local marks1 = vim.api.nvim_buf_get_extmarks(buf, status.ns, 0, -1, { details = true })
+      assert_eq(#marks1, 1)
+      assert_eq(marks1[1][2], 0)
+      assert_eq(marks1[1][4].virt_lines_above, true)
+      assert_eq(marks1[1][4].virt_lines[1], initial_chunks)
+
+      local view = vim.api.nvim_win_call(orig_win, function()
+        return vim.fn.winsaveview()
+      end)
+      assert_eq(view.topline, 1)
+      assert_truthy((view.topfill or 0) >= 1)
+
+      -- Update with new chunks
+      local updated_chunks = {
+        { "✓ Loom: ", "LoomStatus" },
+        { "↻ Refine [gf]", "LoomReviewRefine" },
+      }
+      status.update(buf, { chunks = updated_chunks, spinner = false })
+      local snap2 = status.get(buf)
+      assert_eq(snap2.text, "✓ Loom: ↻ Refine [gf]")
+      assert_eq(snap2.chunks, updated_chunks)
+
+      local marks2 = vim.api.nvim_buf_get_extmarks(buf, status.ns, 0, -1, { details = true })
+      assert_eq(#marks2, 1)
+      assert_eq(marks2[1][4].virt_lines[1], updated_chunks)
+
+      -- Update back to plain text clears chunks
+      status.update(buf, { text = "plain status", hl = "LoomStatus", spinner = false })
+      local snap3 = status.get(buf)
+      assert_eq(snap3.text, "plain status")
+      assert_nil(snap3.chunks)
+
+      local marks3 = vim.api.nvim_buf_get_extmarks(buf, status.ns, 0, -1, { details = true })
+      assert_eq(#marks3, 1)
+      assert_eq(marks3[1][4].virt_lines[1], { { "plain status", "LoomStatus" } })
+
+      status.clear(buf)
+      assert_nil(status.get(buf))
+    end)
   end)
 
   describe("loom.ui.review_bar", function()

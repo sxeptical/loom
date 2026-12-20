@@ -91,13 +91,16 @@ describe("loom.diff", function()
       { "- local c = 3", "LoomDiffDelete" },
     })
 
-    -- Finish streaming -> review state + status badge
+    -- Finish streaming -> review state + color-coded inline status badge (no floating review_bar)
     assert_eq(diff.finish_streaming(buf), true)
     assert_eq(session.state, "review")
     local badge = status.get(buf)
     assert_truthy(badge)
-    assert_match(badge.text, "ga accept")
+    assert_match(badge.text, "Yes %[ga%]")
+    assert_match(badge.text, "No %[gr%]")
+    assert_match(badge.text, "Refine %[gf%]")
     assert_eq(badge.spinner, false)
+    assert_nil(review_bar.get(buf))
 
     -- Accept keeps edits, clears extmarks & status badge, fires on_accept
     assert_eq(diff.accept(buf), true)
@@ -208,10 +211,10 @@ describe("loom.diff", function()
     assert_eq(next(after_gf), nil)
   end)
 
-  it("opens floating review_bar on finish_streaming at line 1 and cleans it up on accept, reject, clear_all, and BufWipeout", function()
+  it("renders only color-coded inline status (no floating review_bar) on finish_streaming and cleans it up on accept, reject, clear_all, and BufWipeout", function()
     local orig_win = vim.api.nvim_get_current_win()
 
-    -- 1. finish_streaming (start_line = 1) -> accept closes review_bar
+    -- 1. finish_streaming (start_line = 1) -> color-coded inline status, NO floating review_bar, accept clears it
     local buf1 = make_buf({ "def fibonacci(n):", "  pass" })
     vim.api.nvim_win_set_buf(orig_win, buf1)
 
@@ -219,62 +222,92 @@ describe("loom.diff", function()
     diff.update_lines(buf1, { "def fibonacci(n):", "  return n if n <= 1 else fibonacci(n - 1) + fibonacci(n - 2)" })
     assert_eq(diff.finish_streaming(buf1), true)
 
-    local bar1 = review_bar.get(buf1)
-    assert_truthy(bar1)
-    assert_truthy(vim.api.nvim_win_is_valid(bar1.win))
+    assert_nil(review_bar.get(buf1))
     assert_eq(vim.api.nvim_get_current_win(), orig_win)
-    local cfg1 = vim.api.nvim_win_get_config(bar1.win)
-    assert_eq(cfg1.focusable, false)
-    assert_truthy(cfg1.row >= 0)
-    assert_truthy(cfg1.col >= 0)
-    assert_match(bar1.text, "Yes %[ga%]")
-    assert_match(bar1.text, "No %[gr%]")
-    assert_match(bar1.text, "Refine %[gf%]")
+
+    local badge1 = status.get(buf1)
+    assert_truthy(badge1)
+    assert_eq(badge1.line, 0)
+    assert_eq(badge1.spinner, false)
+    assert_match(badge1.text, "Yes %[ga%]")
+    assert_match(badge1.text, "No %[gr%]")
+    assert_match(badge1.text, "Refine %[gf%]")
+
+    local marks1 = vim.api.nvim_buf_get_extmarks(buf1, status.ns, 0, -1, { details = true })
+    assert_eq(#marks1, 1)
+    assert_eq(marks1[1][2], 0)
+    assert_eq(marks1[1][4].virt_lines_above, true)
+    local hl_map1 = {}
+    for _, chunk in ipairs(marks1[1][4].virt_lines[1]) do
+      hl_map1[chunk[2]] = (hl_map1[chunk[2]] or "") .. chunk[1]
+    end
+    assert_match(hl_map1.LoomStatus, "Loom:")
+    assert_match(hl_map1.LoomReviewAccept, "Yes %[ga%]")
+    assert_match(hl_map1.LoomReviewReject, "No %[gr%]")
+    assert_match(hl_map1.LoomReviewRefine, "Refine %[gf%]")
 
     assert_eq(diff.accept(buf1), true)
+    assert_nil(status.get(buf1))
     assert_nil(review_bar.get(buf1))
-    assert_eq(vim.api.nvim_win_is_valid(bar1.win), false)
+    assert_eq(#vim.api.nvim_buf_get_extmarks(buf1, status.ns, 0, -1, {}), 0)
 
-    -- 2. finish_streaming -> reject closes review_bar
+    -- 2. finish_streaming -> reject clears inline status (and omits Refine when disabled)
+    config.setup({
+      state_file = false,
+      inline_edit = {
+        keymaps = {
+          accept = "gy",
+          reject = "gn",
+          refine = false,
+        },
+      },
+    })
     local buf2 = make_buf({ "line 1" })
     vim.api.nvim_win_set_buf(orig_win, buf2)
     diff.start_session(buf2, { start_line = 1, end_line = 1 })
     diff.update_lines(buf2, { "updated line 1" })
     assert_eq(diff.finish_streaming(buf2), true)
-    local bar2 = review_bar.get(buf2)
-    assert_truthy(bar2)
+    assert_nil(review_bar.get(buf2))
+    local badge2 = status.get(buf2)
+    assert_truthy(badge2)
+    assert_match(badge2.text, "Yes %[gy%]")
+    assert_match(badge2.text, "No %[gn%]")
+    assert_nil(badge2.text:find("Refine", 1, true))
 
     assert_eq(diff.reject(buf2), true)
+    assert_nil(status.get(buf2))
     assert_nil(review_bar.get(buf2))
-    assert_eq(vim.api.nvim_win_is_valid(bar2.win), false)
+    assert_eq(#vim.api.nvim_buf_get_extmarks(buf2, status.ns, 0, -1, {}), 0)
 
-    -- 3. finish_streaming -> clear_all closes review_bar
+    -- 3. finish_streaming -> clear_all clears inline status
+    config.setup({ state_file = false })
     local buf3 = make_buf({ "alpha" })
     vim.api.nvim_win_set_buf(orig_win, buf3)
     diff.start_session(buf3, { start_line = 1, end_line = 1 })
     diff.update_lines(buf3, { "beta" })
     assert_eq(diff.finish_streaming(buf3), true)
-    local bar3 = review_bar.get(buf3)
-    assert_truthy(bar3)
+    assert_truthy(status.get(buf3))
+    assert_nil(review_bar.get(buf3))
 
     diff.clear_all()
+    assert_nil(status.get(buf3))
     assert_nil(review_bar.get(buf3))
-    assert_eq(vim.api.nvim_win_is_valid(bar3.win), false)
+    assert_eq(#vim.api.nvim_buf_get_extmarks(buf3, status.ns, 0, -1, {}), 0)
 
-    -- 4. finish_streaming -> BufWipeout closes review_bar
+    -- 4. finish_streaming -> BufWipeout clears inline status
     local buf4 = make_buf({ "wiped" })
     vim.api.nvim_win_set_buf(orig_win, buf4)
     diff.start_session(buf4, { start_line = 1, end_line = 1 })
     diff.update_lines(buf4, { "wiped updated" })
     assert_eq(diff.finish_streaming(buf4), true)
-    local bar4 = review_bar.get(buf4)
-    assert_truthy(bar4)
+    assert_truthy(status.get(buf4))
+    assert_nil(review_bar.get(buf4))
 
     vim.api.nvim_buf_delete(buf4, { force = true })
     vim.wait(20, function()
-      return review_bar.get(buf4) == nil and not vim.api.nvim_win_is_valid(bar4.win)
+      return status.get(buf4) == nil
     end, 5)
+    assert_nil(status.get(buf4))
     assert_nil(review_bar.get(buf4))
-    assert_eq(vim.api.nvim_win_is_valid(bar4.win), false)
   end)
 end)

@@ -315,7 +315,7 @@ require("loom").setup({
 
 ### Inline Edit & Diff Review
 
-Diff review keymaps (`ga`, `gr`, `gf`) are attached buffer-locally while an edit is streaming or under review, and any previous buffer-local mappings are restored automatically once accepted or rejected. Once streaming finishes, a non-focusable floating Yes/No review indicator bar (`✓ Yes [ga] │ ✗ No [gr] │ ↻ Refine [gf]`) stays anchored at the top-right of the editor window until accepted or rejected.
+Diff review keymaps (`ga`, `gr`, `gf`) are attached buffer-locally while an edit is streaming or under review, and any previous buffer-local mappings are restored automatically once accepted or rejected. Once streaming finishes, a color-coded inline review indicator (`✓ Loom: Yes [ga] │ ✗ No [gr] │ ↻ Refine [gf]`) stays displayed above the edited region until accepted or rejected.
 
 | Keymap | Mode | Scope | Action | Config Key |
 | --- | --- | --- | --- | --- |
@@ -397,9 +397,9 @@ All highlight groups are defined with `default = true` and re-applied on `ColorS
 | `LoomActiveBadge` | `DiagnosticOk` | Active badge (`[active]`) in the floating `:LoomModels` picker |
 | `LoomPickerFilter` | `Search` | Matched filter substring in the floating `:LoomModels` picker |
 | `LoomSelection` | `Visual` | Highlighted target lines while the floating inline edit prompt is open |
-| `LoomReviewAccept` | `DiagnosticOk` | `✓ Yes [<key>]` pill in the floating inline diff review bar |
-| `LoomReviewReject` | `DiagnosticError` | `✗ No [<key>]` pill in the floating inline diff review bar |
-| `LoomReviewRefine` | `DiagnosticInfo` | `↻ Refine [<key>]` pill in the floating inline diff review bar |
+| `LoomReviewAccept` | `DiagnosticOk` | `Yes [<key>]` action in the inline diff review indicator |
+| `LoomReviewReject` | `DiagnosticError` | `✗ No [<key>]` action in the inline diff review indicator |
+| `LoomReviewRefine` | `DiagnosticInfo` | `↻ Refine [<key>]` action in the inline diff review indicator |
 | `LoomChatNormal` | `NormalFloat` | Background and text of the agent chat and input sidebar panes |
 | `LoomChatWinbar` | `Title` | Title accent in the chat header and prompt divider winbars |
 | `LoomChatUser` | `Function` | User role header (`## You`) and shortcut keys in the chat sidebar |

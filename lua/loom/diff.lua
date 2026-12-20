@@ -25,6 +25,9 @@ end
 local function ensure_highlights()
   vim.api.nvim_set_hl(0, "LoomDiffAdd", { link = "DiffAdd", default = true })
   vim.api.nvim_set_hl(0, "LoomDiffDelete", { link = "DiffDelete", default = true })
+  vim.api.nvim_set_hl(0, "LoomReviewAccept", { link = "DiagnosticOk", default = true })
+  vim.api.nvim_set_hl(0, "LoomReviewReject", { link = "DiagnosticError", default = true })
+  vim.api.nvim_set_hl(0, "LoomReviewRefine", { link = "DiagnosticInfo", default = true })
 end
 
 local function normalize_lines(lines)
@@ -469,35 +472,60 @@ function M.finish_streaming(bufnr)
     return false
   end
 
+  ensure_highlights()
+
   session.state = "review"
   session.stream_handle = nil
 
   local km = get_review_keymaps()
-  local ready_text = string.format(
-    "✓ Loom: ready [%s accept | %s reject | %s refine]",
-    tostring(km.accept),
-    tostring(km.reject),
-    tostring(km.refine)
-  )
-
-  local status = load_optional("loom.ui.status")
-  if status and type(status.update) == "function" then
-    pcall(status.update, bufnr, {
-      line = math.max(0, session.start_line - 1),
-      text = ready_text,
-      spinner = false,
-    })
+  local function key_label(v)
+    if type(v) == "string" and v ~= "" then
+      return v
+    end
+    return nil
   end
 
-  local review_bar = load_optional("loom.ui.review_bar")
-  if review_bar and type(review_bar.show) == "function" then
-    pcall(review_bar.show, bufnr, {
-      start_line = session.start_line,
-      end_line = session.current_end_line,
-      accept_key = km.accept,
-      reject_key = km.reject,
-      refine_key = km.refine,
-    })
+  local accept_key = key_label(km.accept)
+  local reject_key = key_label(km.reject)
+  local refine_key = key_label(km.refine)
+
+  local chunks = {
+    { "✓ Loom: ", "LoomStatus" },
+  }
+  local has_action = false
+  local function add_action(label, hl)
+    if has_action then
+      chunks[#chunks + 1] = { " │ ", "Comment" }
+    end
+    chunks[#chunks + 1] = { label, hl }
+    has_action = true
+  end
+
+  if accept_key then
+    add_action("Yes [" .. accept_key .. "]", "LoomReviewAccept")
+  end
+  if reject_key then
+    add_action("✗ No [" .. reject_key .. "]", "LoomReviewReject")
+  end
+  if refine_key then
+    add_action("↻ Refine [" .. refine_key .. "]", "LoomReviewRefine")
+  end
+
+  local status = load_optional("loom.ui.status")
+  if status then
+    local line_0 = math.max(0, session.start_line - 1)
+    local opts = {
+      line = line_0,
+      chunks = chunks,
+      spinner = false,
+    }
+    if type(status.get) == "function" and status.get(bufnr) and type(status.update) == "function" then
+      pcall(status.update, bufnr, opts)
+    elseif type(status.show) == "function" then
+      pcall(status.show, bufnr, line_0, opts)
+    elseif type(status.update) == "function" then
+      pcall(status.update, bufnr, opts)
+    end
   end
 
   attach_review_keymaps(bufnr, session)

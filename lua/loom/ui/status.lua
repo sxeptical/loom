@@ -14,6 +14,7 @@ local uv = vim.uv or vim.loop
 ---@field line integer
 ---@field text string
 ---@field hl string
+---@field chunks table[]|nil
 ---@field spinner boolean
 ---@field interval_ms integer
 ---@field frame_idx integer
@@ -88,6 +89,60 @@ local function clamp_line(bufnr, line_0idx)
   return target
 end
 
+local function normalize_chunks(chunks, fallback_hl)
+  if type(chunks) ~= "table" or #chunks == 0 then
+    return nil, nil
+  end
+  local out = {}
+  local parts = {}
+  local hl_default = (type(fallback_hl) == "string" and fallback_hl ~= "") and fallback_hl or DEFAULT_HL
+  for _, chunk in ipairs(chunks) do
+    if type(chunk) == "table" then
+      local chunk_text = chunk[1] ~= nil and tostring(chunk[1]) or ""
+      local chunk_hl = (type(chunk[2]) == "string" and chunk[2] ~= "") and chunk[2] or hl_default
+      out[#out + 1] = { chunk_text, chunk_hl }
+      parts[#parts + 1] = chunk_text
+    elseif type(chunk) == "string" then
+      out[#out + 1] = { chunk, hl_default }
+      parts[#parts + 1] = chunk
+    end
+  end
+  if #out == 0 then
+    return nil, nil
+  end
+  return out, table.concat(parts)
+end
+
+local function ensure_topfill_for_buf(bufnr)
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == bufnr then
+      pcall(vim.api.nvim_win_call, win, function()
+        local view = vim.fn.winsaveview()
+        if type(view) == "table" and view.topline == 1 and (view.topfill or 0) == 0 then
+          vim.fn.winrestview({ topfill = 1 })
+        end
+      end)
+    end
+  end
+end
+
+local function build_virt_line(entry)
+  local hl = entry.hl or DEFAULT_HL
+  if type(entry.chunks) == "table" and #entry.chunks > 0 then
+    local line_chunks = {}
+    if entry.spinner then
+      local frame = M.SPINNER_FRAMES[entry.frame_idx] or M.SPINNER_FRAMES[1]
+      line_chunks[#line_chunks + 1] = { frame .. " ", hl }
+    end
+    for _, chunk in ipairs(entry.chunks) do
+      line_chunks[#line_chunks + 1] = { chunk[1], chunk[2] or hl }
+    end
+    return line_chunks
+  end
+  local display = format_badge_text(entry)
+  return { { display, hl } }
+end
+
 local function render(entry)
   local bufnr = entry.bufnr
   if not vim.api.nvim_buf_is_valid(bufnr) then
@@ -98,11 +153,8 @@ local function render(entry)
   local row = clamp_line(bufnr, entry.line)
   entry.line = row
 
-  local display = format_badge_text(entry)
-  local hl = entry.hl or DEFAULT_HL
-
   local mark_opts = {
-    virt_lines = { { { display, hl } } },
+    virt_lines = { build_virt_line(entry) },
     virt_lines_above = true,
   }
   if entry.extmark_id then
@@ -119,6 +171,9 @@ local function render(entry)
 
   if ok then
     entry.extmark_id = id
+    if row == 0 then
+      ensure_topfill_for_buf(bufnr)
+    end
     return id
   end
   return nil
@@ -184,6 +239,7 @@ end
 ---@class LoomStatusOpts
 ---@field text? string
 ---@field hl? string
+---@field chunks? table[]
 ---@field spinner? boolean
 ---@field interval_ms? integer
 ---@field line? integer
@@ -208,12 +264,17 @@ function M.show(bufnr, line_0idx, opts)
   next_generation = next_generation + 1
   local augroup = vim.api.nvim_create_augroup("LoomStatus_" .. tostring(bufnr), { clear = true })
 
+  local hl = (type(parsed.hl) == "string" and parsed.hl ~= "") and parsed.hl or DEFAULT_HL
+  local chunks, chunks_text = normalize_chunks(parsed.chunks, hl)
+  local text = chunks_text ~= nil and chunks_text or (parsed.text ~= nil and tostring(parsed.text) or "")
+
   ---@type LoomStatusEntry
   local entry = {
     bufnr = bufnr,
     line = clamp_line(bufnr, line_0idx or 0),
-    text = parsed.text ~= nil and tostring(parsed.text) or "",
-    hl = (type(parsed.hl) == "string" and parsed.hl ~= "") and parsed.hl or DEFAULT_HL,
+    text = text,
+    hl = hl,
+    chunks = chunks,
     spinner = parsed.spinner == true,
     interval_ms = tonumber(parsed.interval_ms) or DEFAULT_INTERVAL_MS,
     frame_idx = 1,
@@ -264,11 +325,20 @@ function M.update(bufnr, opts)
   if parsed.line ~= nil then
     entry.line = clamp_line(bufnr, parsed.line)
   end
-  if parsed.text ~= nil then
-    entry.text = tostring(parsed.text)
-  end
   if type(parsed.hl) == "string" and parsed.hl ~= "" then
     entry.hl = parsed.hl
+  end
+  if parsed.chunks ~= nil then
+    local chunks, chunks_text = normalize_chunks(parsed.chunks, entry.hl)
+    entry.chunks = chunks
+    if chunks_text ~= nil then
+      entry.text = chunks_text
+    elseif parsed.text ~= nil then
+      entry.text = tostring(parsed.text)
+    end
+  elseif parsed.text ~= nil then
+    entry.chunks = nil
+    entry.text = tostring(parsed.text)
   end
   if parsed.interval_ms ~= nil then
     entry.interval_ms = tonumber(parsed.interval_ms) or DEFAULT_INTERVAL_MS
@@ -336,6 +406,7 @@ function M.get(bufnr)
     line = entry.line,
     text = entry.text,
     hl = entry.hl,
+    chunks = entry.chunks and vim.deepcopy(entry.chunks) or nil,
     spinner = entry.spinner,
     frame_idx = entry.frame_idx,
     extmark_id = entry.extmark_id,
