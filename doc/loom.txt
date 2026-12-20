@@ -44,7 +44,7 @@ inherit the defaults shown below:
           models_url = "https://opencode.ai/inference/go/v1/models",
           api_key_env = "OPENCODE_API_KEY",
           model = "deepseek-v4.1-flash",
-          completion_model = "deepseek-v4.1-flash",
+          completion_model = "deepseek-v4.1-flash-fast",
         },
         openai = {
           adapter = "openai",
@@ -70,9 +70,10 @@ inherit the defaults shown below:
       },
       ghost = {
         enabled = true,
-        debounce_ms = 300,
-        max_prefix_lines = 120,
-        max_suffix_lines = 40,
+        debounce_ms = 150,
+        max_prefix_lines = 60,
+        max_suffix_lines = 20,
+        max_tokens = 128,
         keymaps = {
           accept = "<Tab>",
           accept_word = "<M-Right>",
@@ -157,7 +158,8 @@ OpenCode Go (default)~
   exporting `OPENCODE_API_KEY`. Default endpoints:
     base_url   = "https://opencode.ai/inference/go/openai/v1"
     models_url = "https://opencode.ai/inference/go/v1/models"
-  Default model: `deepseek-v4.1-flash` (for both chat/edit and completion).
+  Default model: `deepseek-v4.1-flash` (chat/edit),
+  `deepseek-v4.1-flash-fast` (completion).
   Use |:LoomModels| to list and switch available Go models interactively.
 
 OpenAI~

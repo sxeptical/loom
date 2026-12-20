@@ -20,7 +20,7 @@ Preconfigured out of the box for **OpenCode Go** (`deepseek-v4.1-flash`), with f
 
 ## Quickstart with OpenCode Go
 
-`loom` defaults to **OpenCode Go** (`https://opencode.ai/inference/go/openai/v1`), using `deepseek-v4.1-flash` for edits, agent chat, and low-latency inline ghost completions.
+`loom` defaults to **OpenCode Go** (`https://opencode.ai/inference/go/openai/v1`), using `deepseek-v4.1-flash` for edits and agent chat, and `deepseek-v4.1-flash-fast` for low-latency inline ghost completions.
 
 1. Authenticate with OpenCode Go using any of:
    - **Inside Neovim**: run `:LoomAuth` (saves your key locally to `stdpath("data")/loom/auth.json` with `0600` permissions).
@@ -129,7 +129,7 @@ require("loom").setup({
       models_url = "https://opencode.ai/inference/go/v1/models",
       api_key_env = "OPENCODE_API_KEY",
       model = "deepseek-v4.1-flash",
-      completion_model = "deepseek-v4.1-flash",
+      completion_model = "deepseek-v4.1-flash-fast",
     },
   },
 })
@@ -217,7 +217,7 @@ require("loom").setup({
       models_url = "https://opencode.ai/inference/go/v1/models",
       api_key_env = "OPENCODE_API_KEY",
       model = "deepseek-v4.1-flash",
-      completion_model = "deepseek-v4.1-flash",
+      completion_model = "deepseek-v4.1-flash-fast",
     },
     openai = {
       adapter = "openai",
@@ -243,9 +243,10 @@ require("loom").setup({
   },
   ghost = {
     enabled = true,
-    debounce_ms = 300,
-    max_prefix_lines = 120,
-    max_suffix_lines = 40,
+    debounce_ms = 150,
+    max_prefix_lines = 60,
+    max_suffix_lines = 20,
+    max_tokens = 128,
     keymaps = {
       accept = "<Tab>",
       accept_word = "<M-Right>",

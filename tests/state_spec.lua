@@ -56,14 +56,14 @@ describe("loom.state", function()
   end)
 
   describe("defaults and path resolution", function()
-    it("defaults OpenCode Go model and completion_model to deepseek-v4.1-flash", function()
+    it("defaults OpenCode Go model to deepseek-v4.1-flash and completion_model to deepseek-v4.1-flash-fast", function()
       assert_eq(config.defaults.providers.opencode_go.model, "deepseek-v4.1-flash")
-      assert_eq(config.defaults.providers.opencode_go.completion_model, "deepseek-v4.1-flash")
+      assert_eq(config.defaults.providers.opencode_go.completion_model, "deepseek-v4.1-flash-fast")
       assert_nil(config.defaults.state_file)
 
       local p = config.get_provider("opencode_go")
       assert_eq(p.model, "deepseek-v4.1-flash")
-      assert_eq(p.completion_model, "deepseek-v4.1-flash")
+      assert_eq(p.completion_model, "deepseek-v4.1-flash-fast")
     end)
 
     it("resolves state path via opts override, config override, and default stdpath('data')", function()
@@ -90,7 +90,7 @@ describe("loom.state", function()
       config.setup({ state_file = state_file })
       local p1 = config.get_provider("opencode_go")
       assert_eq(p1.model, "saved-chat-model")
-      assert_eq(p1.completion_model, "deepseek-v4.1-flash")
+      assert_eq(p1.completion_model, "deepseek-v4.1-flash-fast")
 
       -- 2. Completion selection persists alongside previously saved chat model
       assert_eq(config.set_model("saved-comp-model", "completion"), true)
@@ -141,7 +141,7 @@ describe("loom.state", function()
       -- Simulate fresh Neovim restart
       config.setup({ state_file = state_file })
       assert_eq(config.get_provider("opencode_go").model, "picked-model-v2")
-      assert_eq(config.get_provider("opencode_go").completion_model, "deepseek-v4.1-flash")
+      assert_eq(config.get_provider("opencode_go").completion_model, "deepseek-v4.1-flash-fast")
     end)
 
     it("lets explicit setup() provider overrides win over saved state while restoring non-overridden fields", function()
@@ -182,7 +182,7 @@ describe("loom.state", function()
 
       config.setup({ state_file = state_file })
       assert_eq(config.get_provider("opencode_go").model, "deepseek-v4.1-flash")
-      assert_eq(config.get_provider("opencode_go").completion_model, "deepseek-v4.1-flash")
+      assert_eq(config.get_provider("opencode_go").completion_model, "deepseek-v4.1-flash-fast")
     end)
   end)
 
@@ -197,7 +197,7 @@ describe("loom.state", function()
       config.setup({ state_file = false })
       local p = config.get_provider("opencode_go")
       assert_eq(p.model, "deepseek-v4.1-flash")
-      assert_eq(p.completion_model, "deepseek-v4.1-flash")
+      assert_eq(p.completion_model, "deepseek-v4.1-flash-fast")
       assert_eq(state.load(), {})
       assert_nil(state.get_provider_models("opencode_go"))
 
@@ -236,7 +236,7 @@ describe("loom.state", function()
       assert_nil(state.get_provider_models("opencode_go", { path = missing }))
       config.setup({ state_file = missing })
       assert_eq(config.get_provider("opencode_go").model, "deepseek-v4.1-flash")
-      assert_eq(config.get_provider("opencode_go").completion_model, "deepseek-v4.1-flash")
+      assert_eq(config.get_provider("opencode_go").completion_model, "deepseek-v4.1-flash-fast")
 
       -- Empty file
       write_raw(state_file, "")

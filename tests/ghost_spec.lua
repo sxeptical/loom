@@ -32,12 +32,14 @@ describe("loom.ghost", function()
     saved_env.OPENCODE_API_KEY = vim.env.OPENCODE_API_KEY
     vim.env.OPENCODE_API_KEY = "test-ghost-key"
     http._transport = nil
+    ghost._clear_cache()
     config.setup({ state_file = false })
     ghost.setup()
   end)
 
   after_each(function()
     ghost.clear()
+    ghost._clear_cache()
     http._transport = nil
     for _, buf in ipairs(created_bufs) do
       if vim.api.nvim_buf_is_valid(buf) then
@@ -219,9 +221,11 @@ describe("loom.ghost", function()
 
       flush_scheduled()
 
-      -- Verify FIM request used completion_model
+      -- Verify FIM request used completion_model and fast defaults
       local body = vim.json.decode(captured_stdin)
-      assert_eq(body.model, "deepseek-v4.1-flash")
+      assert_eq(body.model, "deepseek-v4.1-flash-fast")
+      assert_eq(body.max_tokens, 128)
+      assert_eq(body.temperature, 0)
       assert_match(body.messages[2].content, "<|cursor|>")
 
       assert_eq(ghost.status(), "ready")
@@ -497,8 +501,8 @@ describe("loom.ghost", function()
       local sid_a = ghost.get_session_id(buf_a)
       assert_match(sid_a, "^ghost_%x+$")
 
-      -- Second completion in buf_a reuses the exact same session ID
-      assert_eq(ghost.trigger({ row = 0, col = 10 }), true)
+      -- Second completion in buf_a (bypassing cache with force = true) reuses the exact same session ID
+      assert_eq(ghost.trigger({ row = 0, col = 10, force = true }), true)
       assert_eq(ghost.get_session_id(buf_a), sid_a)
 
       -- Completion in buf_b gets a different session ID
@@ -524,6 +528,135 @@ describe("loom.ghost", function()
       vim.api.nvim_buf_delete(buf_a, { force = true })
       assert_nil(ghost.get_session_id(buf_a))
       assert_eq(ghost.get_session_id(buf_b), sid_b)
+    end)
+  end)
+
+  describe("speed optimizations (type-through, LRU cache, fast defaults)", function()
+    it("uses fast defaults (completion_model, debounce_ms, max_tokens, temperature)", function()
+      local cfg = config.get()
+      assert_eq(cfg.providers.opencode_go.completion_model, "deepseek-v4.1-flash-fast")
+      assert_eq(cfg.ghost.debounce_ms, 150)
+      assert_eq(cfg.ghost.max_prefix_lines, 60)
+      assert_eq(cfg.ghost.max_suffix_lines, 20)
+      assert_eq(cfg.ghost.max_tokens, 128)
+
+      local buf = make_buf({ "local x = " }, { filetype = "lua" })
+      vim.api.nvim_set_current_buf(buf)
+      vim.api.nvim_win_set_cursor(0, { 1, 10 })
+
+      local captured_body = nil
+      http._transport = {
+        stream_request = function(opts)
+          captured_body = opts.body
+          opts.on_sse({
+            data = vim.json.encode({
+              choices = { { delta = { content = "1" }, finish_reason = "stop" } },
+            }),
+          })
+          opts.on_sse({ data = "[DONE]" })
+          opts.on_done({ status = 200 })
+          return { cancel = function() end, is_cancelled = function() return false end }
+        end,
+      }
+
+      assert_eq(ghost.trigger({ row = 0, col = 10 }), true)
+      assert_truthy(captured_body)
+      assert_eq(captured_body.model, "deepseek-v4.1-flash-fast")
+      assert_eq(captured_body.max_tokens, 128)
+      assert_eq(captured_body.temperature, 0)
+    end)
+
+    it("slices ghost text instantly on matching TextChangedI type-through and cancels on mismatch", function()
+      local buf = make_buf({ ";" }, { filetype = "lua" })
+      vim.api.nvim_set_current_buf(buf)
+      vim.api.nvim_win_set_cursor(0, { 1, 0 })
+
+      local request_count = 0
+      http._transport = {
+        stream_request = function(opts)
+          request_count = request_count + 1
+          opts.on_sse({
+            data = vim.json.encode({
+              choices = { { delta = { content = "return a + b" }, finish_reason = "stop" } },
+            }),
+          })
+          opts.on_sse({ data = "[DONE]" })
+          opts.on_done({ status = 200 })
+          return { cancel = function() end, is_cancelled = function() return false end }
+        end,
+      }
+
+      assert_eq(ghost.trigger({ row = 0, col = 0 }), true)
+      assert_eq(request_count, 1)
+      assert_eq(ghost.get_suggestion(buf), "return a + b")
+
+      -- Simulate user typing "ret" (trailing ";" keeps cursor col 3 unclamped in headless normal mode)
+      vim.api.nvim_buf_set_lines(buf, 0, 1, false, { "ret;" })
+      vim.api.nvim_win_set_cursor(0, { 1, 3 })
+      vim.api.nvim_exec_autocmds("TextChangedI", { buffer = buf })
+
+      assert_eq(request_count, 1)
+      assert_eq(ghost.has_suggestion(buf), true)
+      assert_eq(ghost.get_suggestion(buf), "urn a + b")
+      local marks = get_extmarks(buf)
+      assert_eq(#marks, 1)
+      assert_eq(marks[1][2], 0)
+      assert_eq(marks[1][3], 3)
+      assert_eq(marks[1][4].virt_text, { { "urn a + b", "LoomGhost" } })
+
+      -- Typing a non-matching character clears and cancels without keeping ghost text
+      vim.api.nvim_buf_set_lines(buf, 0, 1, false, { "retX;" })
+      vim.api.nvim_win_set_cursor(0, { 1, 4 })
+      vim.api.nvim_exec_autocmds("TextChangedI", { buffer = buf })
+
+      assert_eq(ghost.has_suggestion(buf), false)
+      assert_eq(#get_extmarks(buf), 0)
+      assert_eq(ghost.status(), "idle")
+    end)
+
+    it("returns cached completions instantly without a second HTTP request unless opts.force = true", function()
+      local buf = make_buf({ "local ans = " }, { filetype = "lua" })
+      vim.api.nvim_set_current_buf(buf)
+      vim.api.nvim_win_set_cursor(0, { 1, 12 })
+
+      local request_count = 0
+      http._transport = {
+        stream_request = function(opts)
+          request_count = request_count + 1
+          local reply = request_count == 1 and "42" or "99"
+          opts.on_sse({
+            data = vim.json.encode({
+              choices = { { delta = { content = reply }, finish_reason = "stop" } },
+            }),
+          })
+          opts.on_sse({ data = "[DONE]" })
+          opts.on_done({ status = 200 })
+          return { cancel = function() end, is_cancelled = function() return false end }
+        end,
+      }
+
+      -- First call hits HTTP transport and populates cache
+      assert_eq(ghost.trigger({ row = 0, col = 12 }), true)
+      assert_eq(request_count, 1)
+      assert_eq(ghost.status(), "ready")
+      assert_eq(ghost.get_suggestion(buf), "42")
+
+      -- Clear and trigger again at same (filetype, prefix, suffix) -> instant cache hit
+      ghost.clear(buf)
+      assert_eq(ghost.has_suggestion(buf), false)
+      assert_eq(ghost.trigger({ row = 0, col = 12 }), true)
+      assert_eq(request_count, 1)
+      assert_eq(ghost.status(), "ready")
+      assert_eq(ghost.get_suggestion(buf), "42")
+      local marks = get_extmarks(buf)
+      assert_eq(#marks, 1)
+      assert_eq(marks[1][4].virt_text, { { "42", "LoomGhost" } })
+
+      -- opts.force = true bypasses cache and updates the cached value
+      assert_eq(ghost.trigger({ row = 0, col = 12, force = true }), true)
+      assert_eq(request_count, 2)
+      assert_eq(ghost.status(), "ready")
+      assert_eq(ghost.get_suggestion(buf), "99")
     end)
   end)
 end)

@@ -9,7 +9,7 @@ M.defaults = {
       models_url = "https://opencode.ai/inference/go/v1/models",
       api_key_env = "OPENCODE_API_KEY",
       model = "deepseek-v4.1-flash",
-      completion_model = "deepseek-v4.1-flash",
+      completion_model = "deepseek-v4.1-flash-fast",
     },
     openai = {
       adapter = "openai",
@@ -35,9 +35,10 @@ M.defaults = {
   },
   ghost = {
     enabled = true,
-    debounce_ms = 300,
-    max_prefix_lines = 120,
-    max_suffix_lines = 40,
+    debounce_ms = 150,
+    max_prefix_lines = 60,
+    max_suffix_lines = 20,
+    max_tokens = 128,
     keymaps = {
       accept = "<Tab>",
       accept_word = "<M-Right>",

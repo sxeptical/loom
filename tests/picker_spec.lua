@@ -428,12 +428,13 @@ describe("loom.ui.picker", function()
       mock_models({
         "alpha-1",
         "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-fast",
         "kimi-k2",
         "kimi-k4",
         "zeta-9",
       })
 
-      -- Default opencode_go models: model = "deepseek-v4.1-flash", completion_model = "deepseek-v4.1-flash"
+      -- Default opencode_go models: model = "deepseek-v4.1-flash", completion_model = "deepseek-v4.1-flash-fast"
       loom.select_model("chat")
       local h = picker.get_active()
       assert_truthy(h, "expected floating picker to be open for chat role")
@@ -443,6 +444,7 @@ describe("loom.ui.picker", function()
       assert_eq(vim.api.nvim_win_get_cursor(h.win)[1], 2)
       local lines = vim.api.nvim_buf_get_lines(h.buf, 0, -1, false)
       assert_eq(lines[2], "● deepseek-v4.1-flash  [active]")
+      assert_eq(lines[3], "  deepseek-v4.1-flash-fast  [completion]")
       assert_eq((has_hl(get_extmarks_on_row(h.buf, 1), "LoomActiveModel")), true)
       assert_eq((has_hl(get_extmarks_on_row(h.buf, 0), "LoomActiveModel")), false)
 
@@ -452,21 +454,21 @@ describe("loom.ui.picker", function()
       assert_eq(h.select(), true)
 
       assert_eq(config.get_provider().model, "kimi-k4")
-      assert_eq(config.get_provider().completion_model, "deepseek-v4.1-flash")
+      assert_eq(config.get_provider().completion_model, "deepseek-v4.1-flash-fast")
       assert_nil(picker.get_active())
       assert_truthy(#notices >= 1)
       assert_match(notices[#notices].msg, "set chat model to kimi%-k4")
 
-      -- Re-opening chat picker now highlights kimi-k4 as [active] and tags deepseek-v4.1-flash as [completion]
+      -- Re-opening chat picker now highlights kimi-k4 as [active] and tags deepseek-v4.1-flash-fast as [completion]
       loom.select_model("chat")
       local h2 = picker.get_active()
       assert_truthy(h2)
       track(h2)
       local lines2 = vim.api.nvim_buf_get_lines(h2.buf, 0, -1, false)
-      assert_eq(lines2[2], "  deepseek-v4.1-flash  [completion]")
-      assert_eq(lines2[4], "● kimi-k4  [active]")
-      assert_eq((has_hl(get_extmarks_on_row(h2.buf, 3), "LoomActiveModel")), true)
-      assert_eq((has_hl(get_extmarks_on_row(h2.buf, 1), "LoomActiveModel")), false)
+      assert_eq(lines2[3], "  deepseek-v4.1-flash-fast  [completion]")
+      assert_eq(lines2[5], "● kimi-k4  [active]")
+      assert_eq((has_hl(get_extmarks_on_row(h2.buf, 4), "LoomActiveModel")), true)
+      assert_eq((has_hl(get_extmarks_on_row(h2.buf, 2), "LoomActiveModel")), false)
       h2.close()
     end)
 
@@ -476,12 +478,12 @@ describe("loom.ui.picker", function()
         table.insert(notices, { msg = msg, level = level })
       end
 
-      -- Keep default completion_model ("deepseek-v4.1-flash") while using a distinct chat model
+      -- Keep default completion_model ("deepseek-v4.1-flash-fast") while using a distinct chat model
       assert_eq(config.set_model("kimi-k4", "chat"), true)
 
       mock_models({
         "alpha-1",
-        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-fast",
         "glm-5.4-turbo",
         "kimi-k4",
       })
@@ -491,10 +493,10 @@ describe("loom.ui.picker", function()
       assert_truthy(h, "expected floating picker to be open for completion role")
       track(h)
 
-      -- Initial cursor is on active completion model "deepseek-v4.1-flash" (row 2 after list_models sort)
+      -- Initial cursor is on active completion model "deepseek-v4.1-flash-fast" (row 2 after list_models sort)
       assert_eq(vim.api.nvim_win_get_cursor(h.win)[1], 2)
       local lines = vim.api.nvim_buf_get_lines(h.buf, 0, -1, false)
-      assert_eq(lines[2], "● deepseek-v4.1-flash  [active]")
+      assert_eq(lines[2], "● deepseek-v4.1-flash-fast  [active]")
       assert_eq(lines[4], "  kimi-k4  [chat]")
       assert_eq((has_hl(get_extmarks_on_row(h.buf, 1), "LoomActiveModel")), true)
       assert_eq((has_hl(get_extmarks_on_row(h.buf, 3), "LoomActiveModel")), false)
@@ -514,7 +516,8 @@ describe("loom.ui.picker", function()
         table.insert(notices, { msg = msg, level = level })
       end
 
-      -- When chat and completion share the default model, role='all' shows [active]
+      -- When chat and completion share the same model, role='all' shows [active]
+      assert_eq(config.set_model("deepseek-v4.1-flash", "all"), true)
       mock_models({
         "deepseek-v4.1-flash",
         "unified-pro",

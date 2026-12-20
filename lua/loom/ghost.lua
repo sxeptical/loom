@@ -12,14 +12,63 @@ local OPEN_FOR_CLOSE = {
   ["}"] = "{",
 }
 
+local CACHE_MAX = 20
+local cache_map = {}
+local cache_order = {}
+
+local function make_cache_key(ctx)
+  local ft = type(ctx.filetype) == "string" and ctx.filetype or ""
+  local prefix = type(ctx.prefix) == "string" and ctx.prefix or ""
+  local suffix = type(ctx.suffix) == "string" and ctx.suffix or ""
+  local prefix_tail = #prefix > 500 and prefix:sub(-500) or prefix
+  local suffix_head = #suffix > 200 and suffix:sub(1, 200) or suffix
+  return ft .. "\0" .. prefix_tail .. "\0" .. suffix_head
+end
+
+local function cache_touch(key)
+  for i = #cache_order, 1, -1 do
+    if cache_order[i] == key then
+      table.remove(cache_order, i)
+      break
+    end
+  end
+  cache_order[#cache_order + 1] = key
+end
+
+local function cache_get(key)
+  local val = cache_map[key]
+  if val ~= nil then
+    cache_touch(key)
+    return val
+  end
+  return nil
+end
+
+local function cache_set(key, val)
+  if type(val) ~= "string" or val == "" then
+    return
+  end
+  if cache_map[key] == nil and #cache_order >= CACHE_MAX then
+    local oldest = table.remove(cache_order, 1)
+    if oldest ~= nil then
+      cache_map[oldest] = nil
+    end
+  end
+  cache_map[key] = val
+  cache_touch(key)
+end
+
+--- Clear the in-memory ghost completion LRU cache.
+function M._clear_cache()
+  cache_map = {}
+  cache_order = {}
+end
+
 local SYSTEM_PROMPT = table.concat({
-  "You are an inline code completion engine.",
-  "Output ONLY the exact raw text to insert at `<|cursor|>` (never repeat text before or after `<|cursor|>`).",
-  "Do not wrap the output in markdown code fences, backticks, or explanations.",
-  "Strictly match the file's indentation style and width per indent level (never switch to a different indent width such as 2 spaces in a 4-space file).",
-  "Every newline you emit starts at column 0 of the new line, so include full leading indentation from column 0 on every subsequent line.",
-  "Ensure syntactically valid code with balanced blocks/delimiters and zero indentation errors.",
-  "If no completion is appropriate, output nothing.",
+  "Inline code completion engine. Output ONLY the raw text to insert at `<|cursor|>` (no fences, no explanations, no repeating surrounding text).",
+  "Strictly match the file's indentation style and width per indent level.",
+  "Every newline starts at column 0: include full leading indentation from column 0 on subsequent lines.",
+  "Ensure syntactically valid code. If no completion fits, output nothing.",
 }, "\n")
 
 local state = {
@@ -29,6 +78,7 @@ local state = {
   handle = nil,
   streaming = false,
   request_id = 0,
+  active_req = nil,
   suggestion = nil,
   extmark_id = nil,
   scheduled = nil,
@@ -130,6 +180,7 @@ end
 local function cancel_stream()
   state.request_id = state.request_id + 1
   state.streaming = false
+  state.active_req = nil
   if state.handle then
     local h = state.handle
     state.handle = nil
@@ -789,7 +840,40 @@ function M.trigger(opts)
     cursor_row, cursor_col = get_cursor()
   end
 
+  local cache_key = make_cache_key(ctx)
+  if not force then
+    local cached = cache_get(cache_key)
+    if cached and cached ~= "" then
+      local cleaned = M._clean_completion(cached, ctx)
+      if cleaned ~= "" then
+        state.streaming = false
+        state.suggestion = {
+          bufnr = ctx.bufnr,
+          row = ctx.row,
+          col = ctx.col,
+          cursor_row = cursor_row,
+          cursor_col = cursor_col,
+          changedtick = ctx.changedtick,
+          text = cleaned,
+          raw = cached,
+        }
+        state.extmark_id = M._render(ctx.bufnr, ctx.row, ctx.col, cleaned)
+        return true
+      end
+    end
+  end
+
   local req_id = state.request_id
+  local active_req = {
+    req_id = req_id,
+    row = ctx.row,
+    col = ctx.col,
+    cursor_row = cursor_row,
+    cursor_col = cursor_col,
+    changedtick = ctx.changedtick,
+    typed_prefix = "",
+  }
+  state.active_req = active_req
   state.streaming = true
 
   local raw_acc = ""
@@ -808,14 +892,25 @@ function M.trigger(opts)
     if vim.api.nvim_get_current_buf() ~= ctx.bufnr then
       return false
     end
-    if vim.api.nvim_buf_get_changedtick(ctx.bufnr) ~= ctx.changedtick then
+    if vim.api.nvim_buf_get_changedtick(ctx.bufnr) ~= active_req.changedtick then
       return false
     end
     local cur_row, cur_col = get_cursor()
-    if cur_row ~= cursor_row or cur_col ~= cursor_col then
+    if cur_row ~= active_req.cursor_row or cur_col ~= active_req.cursor_col then
       return false
     end
     return true
+  end
+
+  local function apply_typed_prefix(cleaned_full)
+    local tp = active_req.typed_prefix
+    if tp == "" then
+      return cleaned_full
+    end
+    if cleaned_full:sub(1, #tp) == tp then
+      return cleaned_full:sub(#tp + 1)
+    end
+    return ""
   end
 
   local function invalidate_stream()
@@ -841,8 +936,8 @@ function M.trigger(opts)
   local req = {
     role = "completion",
     messages = messages,
-    max_tokens = opts.max_tokens or 256,
-    temperature = opts.temperature ~= nil and opts.temperature or 0.1,
+    max_tokens = opts.max_tokens or cfg.max_tokens or 128,
+    temperature = opts.temperature ~= nil and opts.temperature or 0,
     session_id = session_id,
   }
   if opts.model then
@@ -868,19 +963,20 @@ function M.trigger(opts)
         end
 
         raw_acc = raw_acc .. token
-        local cleaned = M._clean_completion(raw_acc, ctx)
+        local cleaned_full = M._clean_completion(raw_acc, ctx)
+        local cleaned = apply_typed_prefix(cleaned_full)
         if cleaned ~= "" then
           state.suggestion = {
             bufnr = ctx.bufnr,
-            row = ctx.row,
-            col = ctx.col,
-            cursor_row = cursor_row,
-            cursor_col = cursor_col,
-            changedtick = ctx.changedtick,
+            row = active_req.row,
+            col = active_req.col,
+            cursor_row = active_req.cursor_row,
+            cursor_col = active_req.cursor_col,
+            changedtick = active_req.changedtick,
             text = cleaned,
             raw = raw_acc,
           }
-          state.extmark_id = M._render(ctx.bufnr, ctx.row, ctx.col, cleaned)
+          state.extmark_id = M._render(ctx.bufnr, active_req.row, active_req.col, cleaned)
         else
           state.suggestion = nil
           clear_extmark(ctx.bufnr)
@@ -900,24 +996,30 @@ function M.trigger(opts)
 
         state.streaming = false
         state.handle = nil
+        state.active_req = nil
 
         if raw_acc == "" and type(result) == "table" and type(result.content) == "string" then
           raw_acc = result.content
         end
 
-        local cleaned = M._clean_completion(raw_acc, ctx)
+        local cleaned_full = M._clean_completion(raw_acc, ctx)
+        if cleaned_full ~= "" then
+          cache_set(cache_key, cleaned_full)
+        end
+
+        local cleaned = apply_typed_prefix(cleaned_full)
         if cleaned ~= "" then
           state.suggestion = {
             bufnr = ctx.bufnr,
-            row = ctx.row,
-            col = ctx.col,
-            cursor_row = cursor_row,
-            cursor_col = cursor_col,
-            changedtick = ctx.changedtick,
+            row = active_req.row,
+            col = active_req.col,
+            cursor_row = active_req.cursor_row,
+            cursor_col = active_req.cursor_col,
+            changedtick = active_req.changedtick,
             text = cleaned,
             raw = raw_acc,
           }
-          state.extmark_id = M._render(ctx.bufnr, ctx.row, ctx.col, cleaned)
+          state.extmark_id = M._render(ctx.bufnr, active_req.row, active_req.col, cleaned)
         else
           state.suggestion = nil
           clear_extmark(ctx.bufnr)
@@ -932,6 +1034,7 @@ function M.trigger(opts)
         end
         state.streaming = false
         state.handle = nil
+        state.active_req = nil
         state.suggestion = nil
         clear_extmark(ctx.bufnr)
 
@@ -967,7 +1070,7 @@ local function schedule_trigger(bufnr)
   local cfg = get_cfg()
   local debounce_ms = tonumber(cfg.debounce_ms)
   if debounce_ms == nil or debounce_ms < 0 then
-    debounce_ms = 300
+    debounce_ms = 150
   end
 
   local tick = vim.api.nvim_buf_get_changedtick(bufnr)
@@ -1109,6 +1212,63 @@ local function register_keymaps(keymaps)
   end
 end
 
+local function try_type_through(bufnr, tick, row, col)
+  local s = state.suggestion
+  if not s or s.bufnr ~= bufnr or type(s.text) ~= "string" or s.text == "" then
+    return false
+  end
+
+  local prev_row, prev_col = s.row, s.col
+  local typed = nil
+
+  if row == prev_row and col > prev_col then
+    local line = vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1] or ""
+    if col <= #line then
+      typed = line:sub(prev_col + 1, col)
+    end
+  elseif row == prev_row + 1 then
+    local lines = vim.api.nvim_buf_get_lines(bufnr, prev_row, row + 1, false)
+    if #lines == 2 then
+      local prev_tail = lines[1]:sub(prev_col + 1)
+      local new_head = lines[2]:sub(1, col)
+      typed = prev_tail .. "\n" .. new_head
+    end
+  end
+
+  if not typed or typed == "" or #typed > #s.text then
+    return false
+  end
+  if s.text:sub(1, #typed) ~= typed then
+    return false
+  end
+
+  local rest = s.text:sub(#typed + 1)
+  if rest == "" then
+    M.clear(bufnr)
+    return true
+  end
+
+  s.row = row
+  s.col = col
+  s.cursor_row = row
+  s.cursor_col = col
+  s.changedtick = tick
+  s.text = rest
+  s.raw = rest
+
+  if state.streaming and state.active_req and state.active_req.req_id == state.request_id then
+    state.active_req.row = row
+    state.active_req.col = col
+    state.active_req.cursor_row = row
+    state.active_req.cursor_col = col
+    state.active_req.changedtick = tick
+    state.active_req.typed_prefix = state.active_req.typed_prefix .. typed
+  end
+
+  state.extmark_id = M._render(bufnr, row, col, rest)
+  return true
+end
+
 --- Setup ghost-text autocmds and insert-mode keymaps.
 ---@param opts table|nil Optional overrides on top of `config.get().ghost`
 function M.setup(opts)
@@ -1149,6 +1309,9 @@ function M.setup(opts)
       if is_same_pos(state.last_accepted, bufnr, tick, row, col) then
         return
       end
+      if try_type_through(bufnr, tick, row, col) then
+        return
+      end
 
       M.clear(bufnr)
       if M.is_enabled() and is_valid_buffer(bufnr, false) then
@@ -1179,6 +1342,9 @@ function M.setup(opts)
         return
       end
       if is_same_pos(state.last_accepted, bufnr, tick, row, col) then
+        return
+      end
+      if try_type_through(bufnr, tick, row, col) then
         return
       end
 

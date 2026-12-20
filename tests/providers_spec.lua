@@ -765,7 +765,7 @@ describe("loom.providers", function()
 
       assert_nil(err_res)
       local req_body = vim.json.decode(captured_stdin)
-      assert_eq(req_body.model, "deepseek-v4.1-flash")
+      assert_eq(req_body.model, "deepseek-v4.1-flash-fast")
       assert_eq(tokens, { "return ", "42" })
       assert_eq(done_res.content, "return 42")
       assert_eq(done_res.finish_reason, "stop")
