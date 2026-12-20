@@ -14,10 +14,11 @@ local OPEN_FOR_CLOSE = {
 
 local SYSTEM_PROMPT = table.concat({
   "You are an inline code completion engine.",
-  "Output ONLY the exact raw text to insert at `<|cursor|>`.",
-  "Do not repeat any text before or after `<|cursor|>`.",
+  "Output ONLY the exact raw text to insert at `<|cursor|>` (never repeat text before or after `<|cursor|>`).",
   "Do not wrap the output in markdown code fences, backticks, or explanations.",
-  "Preserve exact indentation and whitespace.",
+  "Strictly match the file's indentation style and width per indent level (never switch to a different indent width such as 2 spaces in a 4-space file).",
+  "Every newline you emit starts at column 0 of the new line, so include full leading indentation from column 0 on every subsequent line.",
+  "Ensure syntactically valid code with balanced blocks/delimiters and zero indentation errors.",
   "If no completion is appropriate, output nothing.",
 }, "\n")
 
@@ -392,16 +393,103 @@ function M._render(bufnr, row, col, text)
   return vim.api.nvim_buf_set_extmark(bufnr, M.ns, row, clamped_col, ext_opts)
 end
 
+local function format_indent_label(indent)
+  if type(indent) ~= "table" then
+    return nil
+  end
+  local width = tonumber(indent.width) or 4
+  if indent.style == "tabs" then
+    return string.format("tabs (width %d)", width)
+  end
+  return string.format("%d spaces", width)
+end
+
+local function format_line_indent_label(line_indent)
+  if type(line_indent) ~= "string" or line_indent == "" then
+    return "0"
+  end
+  if line_indent:match("^ +$") then
+    local n = #line_indent
+    return string.format("%d %s", n, n == 1 and "space" or "spaces")
+  end
+  if line_indent:match("^\t+$") then
+    local n = #line_indent
+    return string.format("%d %s", n, n == 1 and "tab" or "tabs")
+  end
+  return string.format("%d chars (mixed spaces/tabs)", #line_indent)
+end
+
+local function get_line_indent(ctx)
+  if type(ctx.line_indent) == "string" then
+    return ctx.line_indent
+  end
+  if type(ctx.line) == "string" and type(ctx.col) == "number" then
+    local col = math.max(0, math.min(ctx.col, #ctx.line))
+    return ctx.line:sub(1, col):match("^[ \t]*") or ""
+  end
+  return ""
+end
+
 --- Build FIM-style completion messages from cursor context.
 ---@param ctx table
 ---@return table[]
 function M._build_messages(ctx)
+  ctx = ctx or {}
   local filepath = (type(ctx.filepath) == "string" and ctx.filepath ~= "") and ctx.filepath or "unnamed"
   local filetype = (type(ctx.filetype) == "string" and ctx.filetype ~= "") and ctx.filetype or "text"
+  local indent = ctx.indent
+  local indent_label = format_indent_label(indent)
+  local line_indent = get_line_indent(ctx)
+  local line_indent_label = format_line_indent_label(line_indent)
+
+  local indent_rule_per_level
+  local sibling_example
+  if type(indent) == "table" then
+    local width = tonumber(indent.width) or 4
+    if indent.style == "tabs" then
+      indent_rule_per_level = string.format("tabs (width %d) per indent level", width)
+      local next_indent = line_indent .. "\t"
+      sibling_example = string.format(
+        "if the current line is indented by %s, sibling statements on following lines MUST start with %s, and statements nested inside a block MUST start with %s",
+        line_indent_label,
+        line_indent_label,
+        format_line_indent_label(next_indent)
+      )
+    else
+      indent_rule_per_level = string.format("%d spaces per indent level — NEVER switch to %d-space indent in a %d-space file", width, width == 4 and 2 or 4, width)
+      local next_indent = line_indent .. string.rep(" ", width)
+      sibling_example = string.format(
+        "if the current line is indented by %s, sibling statements on following lines MUST start with %s, and statements nested inside a block MUST start with %s",
+        line_indent_label,
+        line_indent_label,
+        format_line_indent_label(next_indent)
+      )
+    end
+  else
+    indent_rule_per_level = "the file's exact indent unit per level"
+    sibling_example = "if the current line is indented, sibling statements on following lines MUST start with that same leading indent, and nested statements MUST add one full indent unit"
+  end
+
+  local header_lines = {
+    string.format("File: %s (%s)", filepath, filetype),
+  }
+  if indent_label then
+    header_lines[#header_lines + 1] = "Indentation: " .. indent_label
+  end
+  header_lines[#header_lines + 1] = "Current line leading indent: " .. line_indent_label
+
+  local rules = {
+    "Rules:",
+    "- Output ONLY the exact raw text to insert at `<|cursor|>` (never repeat text before `<|cursor|>` or after `<|cursor|>`).",
+    string.format("- Strictly match the file's indentation (%s).", indent_rule_per_level),
+    string.format("- Every newline you emit starts at column 0 of the new line, so include full leading indentation from column 0 (e.g., %s).", sibling_example),
+    string.format("- Ensure syntactically valid %s code with balanced blocks/delimiters and zero indentation errors.", filetype),
+  }
+
   local user_content = string.format(
-    "File: %s (%s)\nComplete the code at `<|cursor|>`:\n\n%s<|cursor|>%s",
-    filepath,
-    filetype,
+    "%s\n%s\n\nComplete the code at `<|cursor|>`:\n\n%s<|cursor|>%s",
+    table.concat(header_lines, "\n"),
+    table.concat(rules, "\n"),
     ctx.prefix or "",
     ctx.suffix or ""
   )

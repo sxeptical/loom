@@ -164,6 +164,36 @@ describe("loom.ghost", function()
     end)
   end)
 
+  describe("_build_messages", function()
+    it("includes buffer indentation style/width, current line indent, and strict newline indent rules", function()
+      local msgs = ghost._build_messages({
+        filepath = "/repo/fib.py",
+        filetype = "python",
+        indent = { style = "spaces", width = 4, unit = "    " },
+        line = "    ",
+        col = 4,
+        line_indent = "    ",
+        prefix = "def fib(n):\n    ",
+        suffix = "",
+      })
+
+      assert_eq(#msgs, 2)
+      assert_eq(msgs[1].role, "system")
+      assert_match(msgs[1].content, "indentation style and width")
+      assert_match(msgs[1].content, "column 0")
+
+      assert_eq(msgs[2].role, "user")
+      assert_match(msgs[2].content, "File: /repo/fib%.py %(python%)")
+      assert_match(msgs[2].content, "Indentation: 4 spaces")
+      assert_match(msgs[2].content, "Current line leading indent: 4 spaces")
+      assert_match(msgs[2].content, "4 spaces per indent level")
+      assert_match(msgs[2].content, "starts at column 0")
+      assert_match(msgs[2].content, "sibling statements on following lines MUST start with 4 spaces")
+      assert_match(msgs[2].content, "nested inside a block MUST start with 8 spaces")
+      assert_match(msgs[2].content, "valid python code")
+    end)
+  end)
+
   describe("streaming, acceptance, dismissal, and invalidation", function()
     it("streams via mocked http._transport into extmarks and supports full accept()", function()
       local buf = make_buf({ "local sum = " }, { filetype = "lua" })
@@ -214,6 +244,46 @@ describe("loom.ghost", function()
       -- Cursor moved to line 2
       local pos = vim.api.nvim_win_get_cursor(0)
       assert_eq(pos[1], 2)
+    end)
+
+    it("accept() preserves exact 4/8-space Python indentation across multiline blocks", function()
+      local buf = make_buf({
+        "def fib(n):",
+        "    ",
+      }, { filetype = "python" })
+      vim.bo[buf].expandtab = true
+      vim.bo[buf].shiftwidth = 4
+      vim.bo[buf].tabstop = 4
+      vim.api.nvim_set_current_buf(buf)
+      vim.api.nvim_win_set_cursor(0, { 2, 4 })
+
+      local completion = "if n < 0:\n        return 0\n    elif n == 1:\n        return 1"
+      http._transport = {
+        stream_request = function(opts)
+          opts.on_sse({
+            data = vim.json.encode({
+              choices = {
+                { delta = { content = completion }, finish_reason = "stop" },
+              },
+            }),
+          })
+          opts.on_sse({ data = "[DONE]" })
+          opts.on_done({ status = 200 })
+          return { cancel = function() end, is_cancelled = function() return false end }
+        end,
+      }
+
+      assert_eq(ghost.trigger({ row = 1, col = 4 }), true)
+      assert_eq(ghost.get_suggestion(buf), completion)
+      assert_eq(ghost.accept(), true)
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), {
+        "def fib(n):",
+        "    if n < 0:",
+        "        return 0",
+        "    elif n == 1:",
+        "        return 1",
+      })
+      assert_eq(ghost.has_suggestion(buf), false)
     end)
 
     it("supports partial accept_word() and accept_line() updating buffer, cursor, and remaining ghost text", function()

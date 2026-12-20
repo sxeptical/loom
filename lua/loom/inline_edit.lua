@@ -190,6 +190,7 @@ local function collect_insert_context(bufnr, start_line, opts)
     changedtick = vim.api.nvim_buf_get_changedtick(bufnr),
     filepath = vim.api.nvim_buf_get_name(bufnr),
     filetype = vim.bo[bufnr].filetype or "",
+    indent = context.get_indent_info(bufnr),
     start_line = s,
     end_line = s - 1,
     before = table.concat(before_lines, "\n"),
@@ -294,8 +295,22 @@ function M._build_messages(ctx, prompt, opts)
   local start_line = ctx.start_line or 1
   local end_line = ctx.end_line or start_line
 
+  local indent_label
+  if type(ctx.indent) == "table" then
+    local width = tonumber(ctx.indent.width) or 4
+    if ctx.indent.style == "tabs" then
+      indent_label = string.format("tabs (width %d)", width)
+    else
+      indent_label = string.format("%d spaces", width)
+    end
+  end
+
   local parts = {}
-  parts[#parts + 1] = string.format("File: %s (%s)", filepath, filetype)
+  local meta_lines = { string.format("File: %s (%s)", filepath, filetype) }
+  if indent_label then
+    meta_lines[#meta_lines + 1] = "Indentation: " .. indent_label
+  end
+  parts[#parts + 1] = table.concat(meta_lines, "\n")
   if is_insert then
     parts[#parts + 1] = string.format("Insert before line: L%d", start_line)
   else

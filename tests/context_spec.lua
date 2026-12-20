@@ -105,6 +105,44 @@ describe("loom.context", function()
       assert_eq(ctx.prefix, "abc\ndef")
       assert_eq(ctx.suffix, "")
     end)
+
+    it("returns indent metadata and exact line_indent before cursor", function()
+      local py_buf = make_buf({
+        "def fib(n):",
+        "    if n <= 1:",
+      }, { filetype = "python" })
+      vim.bo[py_buf].expandtab = true
+      vim.bo[py_buf].shiftwidth = 4
+      vim.bo[py_buf].tabstop = 4
+
+      local py_indent = context.get_indent_info(py_buf)
+      assert_eq(py_indent, { style = "spaces", width = 4, unit = "    " })
+
+      local py_ctx = context.get_cursor_context(py_buf, { row = 1, col = 4 })
+      assert_eq(py_ctx.indent, { style = "spaces", width = 4, unit = "    " })
+      assert_eq(py_ctx.line_indent, "    ")
+
+      local py_range = context.get_range_context(py_buf, 1, 2)
+      assert_eq(py_range.indent, { style = "spaces", width = 4, unit = "    " })
+
+      local tab_buf = make_buf({
+        "func main() {",
+        "\treturn",
+      }, { filetype = "go" })
+      vim.bo[tab_buf].expandtab = false
+      vim.bo[tab_buf].tabstop = 4
+      vim.bo[tab_buf].shiftwidth = 0
+
+      local tab_indent = context.get_indent_info(tab_buf)
+      assert_eq(tab_indent, { style = "tabs", width = 4, unit = "\t" })
+
+      local tab_ctx = context.get_cursor_context(tab_buf, { row = 1, col = 1 })
+      assert_eq(tab_ctx.indent, { style = "tabs", width = 4, unit = "\t" })
+      assert_eq(tab_ctx.line_indent, "\t")
+
+      local tab_range = context.get_range_context(tab_buf, 1, 2)
+      assert_eq(tab_range.indent, { style = "tabs", width = 4, unit = "\t" })
+    end)
   end)
 
   describe("get_diagnostics and format_diagnostics", function()

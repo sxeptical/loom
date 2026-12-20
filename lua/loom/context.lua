@@ -73,6 +73,33 @@ local function get_cursor_pos(bufnr, opts)
   return 0, 0
 end
 
+--- Return indentation settings for a buffer.
+---@param bufnr integer|nil
+---@return { style: "spaces"|"tabs", width: integer, unit: string }
+function M.get_indent_info(bufnr)
+  bufnr = normalize_bufnr(bufnr)
+  local expandtab = vim.bo[bufnr].expandtab
+  local width = vim.bo[bufnr].shiftwidth
+  if not width or width <= 0 then
+    width = vim.bo[bufnr].tabstop
+  end
+  if not width or width <= 0 then
+    width = 4
+  end
+  if expandtab then
+    return {
+      style = "spaces",
+      width = width,
+      unit = string.rep(" ", width),
+    }
+  end
+  return {
+    style = "tabs",
+    width = width,
+    unit = "\t",
+  }
+end
+
 --- Collect cursor-relative buffer context for ghost-text / FIM completion.
 --- `max_prefix_lines` limits the total number of lines in `prefix` (including the
 --- current line up to `col`); `max_suffix_lines` limits the total number of lines
@@ -139,6 +166,8 @@ function M.get_cursor_context(bufnr, opts)
     row = row,
     col = col,
     line = line,
+    line_indent = line:sub(1, col):match("^[ \t]*") or "",
+    indent = M.get_indent_info(bufnr),
     prefix = prefix,
     suffix = suffix,
   }
@@ -283,6 +312,7 @@ function M.get_range_context(bufnr, start_line, end_line, opts)
     changedtick = vim.api.nvim_buf_get_changedtick(bufnr),
     filepath = vim.api.nvim_buf_get_name(bufnr),
     filetype = vim.bo[bufnr].filetype or "",
+    indent = M.get_indent_info(bufnr),
     start_line = s,
     end_line = e,
     before = table.concat(before_lines, "\n"),

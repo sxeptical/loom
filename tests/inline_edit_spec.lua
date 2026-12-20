@@ -95,6 +95,32 @@ describe("loom.inline_edit", function()
       assert_match(msgs[2].content, "Previous proposed code:")
       assert_match(msgs[2].content, "Instruction:\nFix the bug")
     end)
+
+    it("includes buffer indentation style and width when ctx.indent is present", function()
+      local py_msgs = inline_edit._build_messages({
+        filepath = "/repo/app.py",
+        filetype = "python",
+        indent = { style = "spaces", width = 4, unit = "    " },
+        start_line = 2,
+        end_line = 3,
+        before = "def f(n):",
+        selected = "    pass",
+        after = "",
+      }, "Implement")
+      assert_match(py_msgs[2].content, "Indentation: 4 spaces")
+
+      local go_msgs = inline_edit._build_messages({
+        filepath = "/repo/main.go",
+        filetype = "go",
+        indent = { style = "tabs", width = 4, unit = "\t" },
+        start_line = 2,
+        end_line = 3,
+        before = "func f() {",
+        selected = "\treturn",
+        after = "}",
+      }, "Implement")
+      assert_match(go_msgs[2].content, "Indentation: tabs %(width 4%)")
+    end)
   end)
 
   describe("live streaming, review, rollback, refine, and :LoomEdit command", function()
