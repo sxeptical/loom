@@ -79,6 +79,51 @@ describe("loom.ghost", function()
       local ctx3 = { line = "local a = ;", col = 10 }
       assert_eq(ghost._clean_completion("42;", ctx3), "42")
     end)
+
+    it("prevents double-indentation on the first line across cases A-E", function()
+      -- Case A: def foo(): (0) -> "    <|cursor|>" (4) + "    if n < 0:\n        return 0"
+      local ctx_a = {
+        line = "    ",
+        col = 4,
+        prefix = "def foo():\n    ",
+      }
+      assert_eq(
+        ghost._clean_completion("    if n < 0:\n        return 0", ctx_a),
+        "if n < 0:\n        return 0"
+      )
+
+      -- Case B: "    a = 1" (4) -> "    <|cursor|>" (4) + "    b = 2"
+      local ctx_b = {
+        line = "    ",
+        col = 4,
+        prefix = "    a = 1\n    ",
+      }
+      assert_eq(ghost._clean_completion("    b = 2", ctx_b), "b = 2")
+
+      -- Case C: "    if n < 0:" (4, block opener) -> "    <|cursor|>" (4) + "        return 0" (8)
+      local ctx_c = {
+        line = "    ",
+        col = 4,
+        prefix = "    if n < 0:\n    ",
+      }
+      assert_eq(ghost._clean_completion("        return 0", ctx_c), "    return 0")
+
+      -- Case D: "    if n < 0:" (4, block opener) -> "    <|cursor|>" (4) + "    return 0" (4, relative +1)
+      local ctx_d = {
+        line = "    ",
+        col = 4,
+        prefix = "    if n < 0:\n    ",
+      }
+      assert_eq(ghost._clean_completion("    return 0", ctx_d), "    return 0")
+
+      -- Case E: def foo(): (0) -> "    <|cursor|>" (4) + "  return 0" (partial 2-space duplicate)
+      local ctx_e = {
+        line = "    ",
+        col = 4,
+        prefix = "def foo():\n    ",
+      }
+      assert_eq(ghost._clean_completion("  return 0", ctx_e), "return 0")
+    end)
   end)
 
   describe("_take_word and _take_line", function()
@@ -188,6 +233,7 @@ describe("loom.ghost", function()
       assert_match(msgs[2].content, "File: /repo/fib%.py %(python%)")
       assert_match(msgs[2].content, "Indentation: 4 spaces")
       assert_match(msgs[2].content, "Current line leading indent: 4 spaces")
+      assert_match(msgs[2].content, "Do NOT repeat the leading whitespace already before")
       assert_match(msgs[2].content, "4 spaces per indent level")
       assert_match(msgs[2].content, "starts at column 0")
       assert_match(msgs[2].content, "sibling statements on following lines MUST start with 4 spaces")
@@ -288,6 +334,89 @@ describe("loom.ghost", function()
         "        return 1",
       })
       assert_eq(ghost.has_suggestion(buf), false)
+    end)
+
+    it("accept() deduplicates leading indentation end-to-end for cases A-E", function()
+      local cases = {
+        {
+          name = "Case A",
+          lines = { "def foo():", "    " },
+          row = 1,
+          col = 4,
+          raw = "    if n < 0:\n        return 0",
+          expected_suggestion = "if n < 0:\n        return 0",
+          expected_lines = { "def foo():", "    if n < 0:", "        return 0" },
+        },
+        {
+          name = "Case B",
+          lines = { "    a = 1", "    " },
+          row = 1,
+          col = 4,
+          raw = "    b = 2",
+          expected_suggestion = "b = 2",
+          expected_lines = { "    a = 1", "    b = 2" },
+        },
+        {
+          name = "Case C",
+          lines = { "    if n < 0:", "    " },
+          row = 1,
+          col = 4,
+          raw = "        return 0",
+          expected_suggestion = "    return 0",
+          expected_lines = { "    if n < 0:", "        return 0" },
+        },
+        {
+          name = "Case D",
+          lines = { "    if n < 0:", "    " },
+          row = 1,
+          col = 4,
+          raw = "    return 0",
+          expected_suggestion = "    return 0",
+          expected_lines = { "    if n < 0:", "        return 0" },
+        },
+        {
+          name = "Case E",
+          lines = { "def foo():", "    " },
+          row = 1,
+          col = 4,
+          raw = "  return 0",
+          expected_suggestion = "return 0",
+          expected_lines = { "def foo():", "    return 0" },
+        },
+      }
+
+      for _, case in ipairs(cases) do
+        ghost.clear()
+        ghost._clear_cache()
+
+        local buf = make_buf(case.lines, { filetype = "python" })
+        vim.bo[buf].expandtab = true
+        vim.bo[buf].shiftwidth = 4
+        vim.bo[buf].tabstop = 4
+        vim.api.nvim_set_current_buf(buf)
+        vim.api.nvim_win_set_cursor(0, { case.row + 1, case.col })
+
+        http._transport = {
+          stream_request = function(opts)
+            opts.on_sse({
+              data = vim.json.encode({
+                choices = {
+                  { delta = { content = case.raw }, finish_reason = "stop" },
+                },
+              }),
+            })
+            opts.on_sse({ data = "[DONE]" })
+            opts.on_done({ status = 200 })
+            return { cancel = function() end, is_cancelled = function() return false end }
+          end,
+        }
+
+        assert_eq(ghost.trigger({ row = case.row, col = case.col }), true, case.name)
+        assert_eq(ghost.get_suggestion(buf), case.expected_suggestion, case.name)
+        assert_eq(ghost.accept(), true, case.name)
+        assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), case.expected_lines, case.name)
+        assert_eq(ghost.has_suggestion(buf), false, case.name)
+      end
     end)
 
     it("supports partial accept_word() and accept_line() updating buffer, cursor, and remaining ghost text", function()

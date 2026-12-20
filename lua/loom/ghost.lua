@@ -225,10 +225,48 @@ local function should_strip_single_suffix(text, ch)
   return true
 end
 
+local function find_prev_non_empty_line(prefix)
+  if type(prefix) ~= "string" or prefix == "" then
+    return nil
+  end
+  local last_nl = prefix:match(".*()\n")
+  if not last_nl then
+    return nil
+  end
+  local lines = vim.split(prefix:sub(1, last_nl - 1), "\n", { plain = true })
+  for i = #lines, 1, -1 do
+    if lines[i]:match("%S") then
+      return lines[i]
+    end
+  end
+  return nil
+end
+
+local function is_block_opener(line)
+  if type(line) ~= "string" then
+    return false
+  end
+  local trimmed = vim.trim(line)
+  if trimmed == "" then
+    return false
+  end
+  local last = trimmed:sub(-1)
+  if last == ":" or last == "{" or last == "(" or last == "[" then
+    return true
+  end
+  if trimmed:sub(-2) == "=>" or trimmed:sub(-2) == "->" then
+    return true
+  end
+  if trimmed:match("%f[%w]then$") or trimmed:match("%f[%w]do$") then
+    return true
+  end
+  return false
+end
+
 --- Clean raw completion text: strip accidental markdown fences and prefix/suffix
 --- overlap with the current line while preserving leading indentation/spaces.
 ---@param raw string|nil
----@param ctx table|nil { line?: string, col?: integer }
+---@param ctx table|nil { line?: string, col?: integer, prefix?: string }
 ---@return string
 function M._clean_completion(raw, ctx)
   if type(raw) ~= "string" or raw == "" then
@@ -288,12 +326,35 @@ function M._clean_completion(raw, ctx)
     local after = ctx.line:sub(col + 1)
 
     if before ~= "" and text ~= "" then
-      local max_k = math.min(#before, #text)
-      for k = max_k, 2, -1 do
-        local overlap = before:sub(#before - k + 1)
-        if text:sub(1, k) == overlap and overlap:match("%S") then
-          text = text:sub(k + 1)
-          break
+      if before:match("^[ \t]+$") then
+        local lead_ws = text:match("^[ \t]*") or ""
+        if lead_ws ~= "" then
+          local prev_line = find_prev_non_empty_line(ctx.prefix)
+          local prev_ws = prev_line and (prev_line:match("^[ \t]*") or "") or ""
+          local prev_opens_block = is_block_opener(prev_line)
+          if text:sub(1, #before) == before then
+            local keep_relative_indent = prev_opens_block
+              and #prev_ws == #before
+              and #lead_ws == #before
+            if not keep_relative_indent then
+              text = text:sub(#before + 1)
+            end
+          elseif
+            (not prev_opens_block or #prev_ws < #before)
+            and #lead_ws < #before
+            and before:sub(1, #lead_ws) == lead_ws
+          then
+            text = text:sub(#lead_ws + 1)
+          end
+        end
+      else
+        local max_k = math.min(#before, #text)
+        for k = max_k, 2, -1 do
+          local overlap = before:sub(#before - k + 1)
+          if text:sub(1, k) == overlap and overlap:match("%S") then
+            text = text:sub(k + 1)
+            break
+          end
         end
       end
     end
@@ -529,13 +590,20 @@ function M._build_messages(ctx)
   end
   header_lines[#header_lines + 1] = "Current line leading indent: " .. line_indent_label
 
+  local line_before = (type(ctx.line) == "string" and type(ctx.col) == "number")
+      and ctx.line:sub(1, math.max(0, math.min(ctx.col, #ctx.line)))
+    or line_indent
+
   local rules = {
     "Rules:",
     "- Output ONLY the exact raw text to insert at `<|cursor|>` (never repeat text before `<|cursor|>` or after `<|cursor|>`).",
-    string.format("- Strictly match the file's indentation (%s).", indent_rule_per_level),
-    string.format("- Every newline you emit starts at column 0 of the new line, so include full leading indentation from column 0 (e.g., %s).", sibling_example),
-    string.format("- Ensure syntactically valid %s code with balanced blocks/delimiters and zero indentation errors.", filetype),
   }
+  if line_before:match("^[ \t]+$") then
+    rules[#rules + 1] = "- Do NOT repeat the leading whitespace already before `<|cursor|>` on the first line of your output."
+  end
+  rules[#rules + 1] = string.format("- Strictly match the file's indentation (%s).", indent_rule_per_level)
+  rules[#rules + 1] = string.format("- Every newline you emit starts at column 0 of the new line, so include full leading indentation from column 0 (e.g., %s).", sibling_example)
+  rules[#rules + 1] = string.format("- Ensure syntactically valid %s code with balanced blocks/delimiters and zero indentation errors.", filetype)
 
   local user_content = string.format(
     "%s\n%s\n\nComplete the code at `<|cursor|>`:\n\n%s<|cursor|>%s",
