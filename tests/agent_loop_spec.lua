@@ -446,4 +446,297 @@ describe("loom.agent.loop", function()
       seen_req_ids[h["x-opencode-request"]] = true
     end
   end)
+
+  it("auto-detects project root, injects active file and open buffer context, and runs tools in detected root when opts.cwd is omitted", function()
+    local uv = vim.uv or vim.loop
+    local orig_cwd = vim.fn.getcwd()
+    local other_cwd = vim.fn.tempname()
+    vim.fn.mkdir(other_cwd, "p")
+
+    local function canon(p)
+      local norm = vim.fs.normalize(p):gsub("/+$", "")
+      local real = uv.fs_realpath(norm)
+      return real and vim.fs.normalize(real):gsub("/+$", "") or norm
+    end
+
+    local ok_test, test_err = pcall(function()
+      -- Create a temp project with .git marker inside tmp_dir
+      vim.fn.mkdir(tmp_dir .. "/.git", "p")
+      local main_path = write_disk("src/main.lua", {
+        "local M = {}",
+        "M.value = 1",
+        "return M",
+      })
+      local helper_path = write_disk("src/helper.lua", {
+        "return function(x) return x + 1 end",
+      })
+
+      -- Change Neovim's cwd to a completely different directory
+      vim.fn.chdir(other_cwd)
+
+      -- Open helper buffer first (listed normal buffer)
+      local helper_buf = vim.api.nvim_create_buf(true, false)
+      table.insert(created_bufs, helper_buf)
+      vim.api.nvim_buf_set_name(helper_buf, helper_path)
+      vim.api.nvim_buf_set_lines(helper_buf, 0, -1, false, { "return function(x) return x + 1 end" })
+      vim.bo[helper_buf].filetype = "lua"
+
+      -- Open active main buffer and place cursor at line 2
+      local main_buf = vim.api.nvim_create_buf(true, false)
+      table.insert(created_bufs, main_buf)
+      vim.api.nvim_buf_set_name(main_buf, main_path)
+      vim.api.nvim_buf_set_lines(main_buf, 0, -1, false, {
+        "local M = {}",
+        "M.value = 1",
+        "return M",
+      })
+      vim.bo[main_buf].filetype = "lua"
+      vim.api.nvim_set_current_buf(main_buf)
+      vim.api.nvim_win_set_cursor(0, { 2, 0 })
+
+      local turn = 0
+      local captured_bodies = {}
+      http._transport = function(_cmd, sys_opts, on_exit)
+        turn = turn + 1
+        table.insert(captured_bodies, vim.json.decode(sys_opts.stdin))
+        sys_opts.stdout(nil, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+
+        if turn == 1 then
+          -- Turn 1: list_files in detected workspace root
+          sys_opts.stdout(
+            nil,
+            "data: "
+              .. vim.json.encode({
+                choices = {
+                  {
+                    delta = {
+                      tool_calls = {
+                        {
+                          index = 0,
+                          id = "call_list",
+                          ["function"] = { name = "list_files", arguments = "{}" },
+                        },
+                      },
+                    },
+                    finish_reason = "tool_calls",
+                  },
+                },
+              })
+              .. "\r\n\r\n"
+          )
+        elseif turn == 2 then
+          -- Turn 2: read_file relative to detected root
+          sys_opts.stdout(
+            nil,
+            "data: "
+              .. vim.json.encode({
+                choices = {
+                  {
+                    delta = {
+                      tool_calls = {
+                        {
+                          index = 0,
+                          id = "call_read",
+                          ["function"] = { name = "read_file", arguments = '{"path":"src/main.lua"}' },
+                        },
+                      },
+                    },
+                    finish_reason = "tool_calls",
+                  },
+                },
+              })
+              .. "\r\n\r\n"
+          )
+        elseif turn == 3 then
+          -- Turn 3: edit_buffer relative to detected root
+          sys_opts.stdout(
+            nil,
+            "data: "
+              .. vim.json.encode({
+                choices = {
+                  {
+                    delta = {
+                      tool_calls = {
+                        {
+                          index = 0,
+                          id = "call_edit",
+                          ["function"] = {
+                            name = "edit_buffer",
+                            arguments = vim.json.encode({
+                              path = "src/main.lua",
+                              start_line = 2,
+                              end_line = 2,
+                              new_content = "M.value = 42",
+                            }),
+                          },
+                        },
+                      },
+                    },
+                    finish_reason = "tool_calls",
+                  },
+                },
+              })
+              .. "\r\n\r\n"
+          )
+        else
+          sys_opts.stdout(nil, 'data: {"choices":[{"delta":{"content":"Done."},"finish_reason":"stop"}]}\r\n\r\n')
+        end
+        sys_opts.stdout(nil, "data: [DONE]\r\n\r\n")
+        on_exit({ code = 0 })
+        return { kill = function() end }
+      end
+
+      -- Notice: opts.cwd is NOT passed!
+      local session = loop.create_session()
+      local tool_ends = {}
+      local done_res = nil
+      local err_res = nil
+
+      assert_eq(session.send("Update M.value to 42", {
+        on_tool_end = function(tc, res_str, is_err)
+          table.insert(tool_ends, { name = tc.name, res = res_str, is_err = is_err })
+        end,
+        on_done = function(res)
+          done_res = res
+        end,
+        on_error = function(e)
+          err_res = e
+        end,
+      }), true)
+
+      local completed = wait_until(function()
+        return done_res ~= nil or err_res ~= nil
+      end, 3000, 10)
+      assert_eq(completed, true)
+      assert_nil(err_res)
+      assert_eq(turn, 4)
+
+      -- Inspect system prompt sent to provider
+      local sys_msg = captured_bodies[1].messages[1]
+      assert_eq(sys_msg.role, "system")
+      local root_in_prompt = sys_msg.content:match("Workspace root: ([^\n]+)")
+      assert_truthy(root_in_prompt)
+      assert_eq(canon(root_in_prompt), canon(tmp_dir))
+      assert_match(sys_msg.content, "Active file: src/main%.lua")
+      assert_match(sys_msg.content, "lua")
+      assert_match(sys_msg.content, "L2")
+      assert_match(sys_msg.content, "Other open buffers:")
+      assert_match(sys_msg.content, "src/helper%.lua")
+
+      -- Verify all 3 tools operated inside the detected project root
+      assert_eq(#tool_ends, 3)
+      assert_eq(tool_ends[1].name, "list_files")
+      assert_eq(tool_ends[1].is_err, false)
+      assert_match(tool_ends[1].res, "src/main%.lua")
+      assert_match(tool_ends[1].res, "src/helper%.lua")
+
+      assert_eq(tool_ends[2].name, "read_file")
+      assert_eq(tool_ends[2].is_err, false)
+      assert_match(tool_ends[2].res, "2: M%.value = 1")
+
+      assert_eq(tool_ends[3].name, "edit_buffer")
+      assert_eq(tool_ends[3].is_err, false)
+      assert_match(tool_ends[3].res, "Staged live edit on src/main%.lua")
+      assert_eq(diff.has_session(main_buf), true)
+      assert_eq(vim.api.nvim_buf_get_lines(main_buf, 0, -1, false), {
+        "local M = {}",
+        "M.value = 42",
+        "return M",
+      })
+    end)
+
+    vim.fn.chdir(orig_cwd)
+    if vim.fn.isdirectory(other_cwd) == 1 then
+      vim.fn.delete(other_cwd, "rf")
+    end
+    if not ok_test then
+      error(test_err)
+    end
+  end)
+
+  it("preserves explicit opts.cwd even when an editor buffer from another project is active", function()
+    local other_proj = vim.fn.tempname()
+    vim.fn.mkdir(other_proj .. "/.git", "p")
+
+    local ok_test, test_err = pcall(function()
+      -- Write a file in explicit cwd (tmp_dir)
+      write_disk("explicit_only.txt", { "from explicit cwd" })
+
+      -- Open a buffer in other_proj
+      local other_file = other_proj .. "/elsewhere.lua"
+      vim.fn.writefile({ "return 'other'" }, other_file)
+      local other_buf = vim.api.nvim_create_buf(true, false)
+      table.insert(created_bufs, other_buf)
+      vim.api.nvim_buf_set_name(other_buf, other_file)
+      vim.api.nvim_buf_set_lines(other_buf, 0, -1, false, { "return 'other'" })
+      vim.bo[other_buf].filetype = "lua"
+      vim.api.nvim_set_current_buf(other_buf)
+
+      local turn = 0
+      local captured_bodies = {}
+      http._transport = function(_cmd, sys_opts, on_exit)
+        turn = turn + 1
+        table.insert(captured_bodies, vim.json.decode(sys_opts.stdin))
+        sys_opts.stdout(nil, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+        if turn == 1 then
+          sys_opts.stdout(
+            nil,
+            "data: "
+              .. vim.json.encode({
+                choices = {
+                  {
+                    delta = {
+                      tool_calls = {
+                        {
+                          index = 0,
+                          id = "call_read_explicit",
+                          ["function"] = { name = "read_file", arguments = '{"path":"explicit_only.txt"}' },
+                        },
+                      },
+                    },
+                    finish_reason = "tool_calls",
+                  },
+                },
+              })
+              .. "\r\n\r\n"
+          )
+        else
+          sys_opts.stdout(nil, 'data: {"choices":[{"delta":{"content":"Read explicit."},"finish_reason":"stop"}]}\r\n\r\n')
+        end
+        sys_opts.stdout(nil, "data: [DONE]\r\n\r\n")
+        on_exit({ code = 0 })
+        return { kill = function() end }
+      end
+
+      local session = loop.create_session({ cwd = tmp_dir })
+      local tool_ends = {}
+      local done_res = nil
+      assert_eq(session.send("Read explicit_only.txt", {
+        on_tool_end = function(tc, res_str, is_err)
+          table.insert(tool_ends, { name = tc.name, res = res_str, is_err = is_err })
+        end,
+        on_done = function(res)
+          done_res = res
+        end,
+      }), true)
+
+      assert_eq(wait_until(function()
+        return done_res ~= nil
+      end, 3000, 10), true)
+
+      local sys_msg = captured_bodies[1].messages[1]
+      assert_eq(sys_msg.role, "system")
+      assert_match(sys_msg.content, "Workspace root: " .. vim.pesc(tmp_dir))
+      assert_eq(#tool_ends, 1)
+      assert_eq(tool_ends[1].is_err, false)
+      assert_match(tool_ends[1].res, "1: from explicit cwd")
+    end)
+
+    if vim.fn.isdirectory(other_proj) == 1 then
+      vim.fn.delete(other_proj, "rf")
+    end
+    if not ok_test then
+      error(test_err)
+    end
+  end)
 end)

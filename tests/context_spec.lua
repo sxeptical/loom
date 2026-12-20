@@ -198,4 +198,134 @@ describe("loom.context", function()
       assert_eq(no_diag.diagnostics, {})
     end)
   end)
+
+  describe("detect_workspace_root", function()
+    local uv = vim.uv or vim.loop
+    local orig_cwd = nil
+    local tmp_dirs = {}
+
+    local function make_tmp_dir()
+      local d = vim.fn.tempname()
+      vim.fn.mkdir(d, "p")
+      table.insert(tmp_dirs, d)
+      return d
+    end
+
+    local function make_file_buf(lines, opts)
+      opts = opts or {}
+      local buf = vim.api.nvim_create_buf(true, false)
+      table.insert(created_bufs, buf)
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+      if opts.filetype then
+        vim.bo[buf].filetype = opts.filetype
+      end
+      if opts.name then
+        vim.api.nvim_buf_set_name(buf, opts.name)
+      end
+      return buf
+    end
+
+    local function canon(p)
+      local norm = vim.fs.normalize(p):gsub("/+$", "")
+      local real = uv.fs_realpath(norm)
+      return real and vim.fs.normalize(real):gsub("/+$", "") or norm
+    end
+
+    before_each(function()
+      orig_cwd = vim.fn.getcwd()
+    end)
+
+    after_each(function()
+      if orig_cwd and vim.fn.isdirectory(orig_cwd) == 1 then
+        vim.fn.chdir(orig_cwd)
+      end
+      for _, d in ipairs(tmp_dirs) do
+        if vim.fn.isdirectory(d) == 1 then
+          vim.fn.delete(d, "rf")
+        end
+      end
+      tmp_dirs = {}
+    end)
+
+    it("detects project root via .git, package.json, and pyproject.toml even when getcwd() is elsewhere", function()
+      local other_cwd = make_tmp_dir()
+      vim.fn.chdir(other_cwd)
+
+      -- 1. .git marker
+      local git_proj = make_tmp_dir()
+      vim.fn.mkdir(git_proj .. "/.git", "p")
+      vim.fn.mkdir(git_proj .. "/src/nested", "p")
+      local git_file = git_proj .. "/src/nested/app.lua"
+      vim.fn.writefile({ "return 1" }, git_file)
+      local git_buf = make_file_buf({ "return 1" }, { filetype = "lua", name = git_file })
+      vim.api.nvim_set_current_buf(git_buf)
+      assert_eq(canon(context.detect_workspace_root()), canon(git_proj))
+
+      -- 2. package.json marker
+      local js_proj = make_tmp_dir()
+      vim.fn.writefile({ '{"name":"demo"}' }, js_proj .. "/package.json")
+      vim.fn.mkdir(js_proj .. "/lib", "p")
+      local js_file = js_proj .. "/lib/index.js"
+      vim.fn.writefile({ "export const x = 1;" }, js_file)
+      local js_buf = make_file_buf({ "export const x = 1;" }, { filetype = "javascript", name = js_file })
+      vim.api.nvim_set_current_buf(js_buf)
+      assert_eq(canon(context.detect_workspace_root()), canon(js_proj))
+
+      -- 3. pyproject.toml marker
+      local py_proj = make_tmp_dir()
+      vim.fn.writefile({ "[project]", 'name = "demo"' }, py_proj .. "/pyproject.toml")
+      vim.fn.mkdir(py_proj .. "/pkg/sub", "p")
+      local py_file = py_proj .. "/pkg/sub/mod.py"
+      vim.fn.writefile({ "x = 1" }, py_file)
+      local py_buf = make_file_buf({ "x = 1" }, { filetype = "python", name = py_file })
+      vim.api.nvim_set_current_buf(py_buf)
+      assert_eq(canon(context.detect_workspace_root()), canon(py_proj))
+    end)
+
+    it("falls back to the file's parent directory when no root marker exists (including unsaved new files)", function()
+      local other_cwd = make_tmp_dir()
+      vim.fn.chdir(other_cwd)
+
+      -- Existing file with no project markers above it
+      local plain_dir = make_tmp_dir()
+      local sub_dir = plain_dir .. "/notes"
+      vim.fn.mkdir(sub_dir, "p")
+      local saved_file = sub_dir .. "/todo.txt"
+      vim.fn.writefile({ "buy milk" }, saved_file)
+      local saved_buf = make_file_buf({ "buy milk" }, { filetype = "text", name = saved_file })
+      vim.api.nvim_set_current_buf(saved_buf)
+      assert_eq(canon(context.detect_workspace_root()), canon(sub_dir))
+
+      -- Unsaved new file path (file does not exist on disk yet, nor does its nested dir)
+      local unsaved_dir = plain_dir .. "/brand_new_dir"
+      local unsaved_file = unsaved_dir .. "/draft.lua"
+      local unsaved_buf = make_file_buf({ "-- draft" }, { filetype = "lua", name = unsaved_file })
+      vim.api.nvim_set_current_buf(unsaved_buf)
+      assert_eq(vim.fs.normalize(context.detect_workspace_root()), vim.fs.normalize(unsaved_dir))
+    end)
+
+    it("honors explicit opts.cwd override", function()
+      local proj = make_tmp_dir()
+      vim.fn.mkdir(proj .. "/.git", "p")
+      local proj_file = proj .. "/main.lua"
+      vim.fn.writefile({ "return true" }, proj_file)
+      local buf = make_file_buf({ "return true" }, { filetype = "lua", name = proj_file })
+      vim.api.nvim_set_current_buf(buf)
+
+      local explicit = make_tmp_dir()
+      assert_eq(context.detect_workspace_root(buf, { cwd = explicit }), explicit)
+      assert_eq(context.detect_workspace_root(nil, { cwd = explicit }), explicit)
+    end)
+
+    it("falls back to getcwd() when no named file buffer is open", function()
+      local custom_cwd = make_tmp_dir()
+      vim.fn.chdir(custom_cwd)
+
+      local unnamed = make_file_buf({ "scratch text" }, { filetype = "text" })
+      vim.api.nvim_set_current_buf(unnamed)
+
+      assert_eq(canon(context.detect_workspace_root(unnamed)), canon(custom_cwd))
+      assert_eq(canon(context.detect_workspace_root()), canon(custom_cwd))
+    end)
+  end)
 end)

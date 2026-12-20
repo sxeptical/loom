@@ -48,7 +48,7 @@ local TOOL_DEFINITIONS = {
   },
   {
     name = "list_files",
-    description = "List files under a workspace directory, skipping .git, node_modules, and .DS_Store.",
+    description = "List files under a workspace directory, skipping hidden dotfiles/dotdirs and node_modules.",
     parameters = {
       type = "object",
       properties = {
@@ -295,6 +295,72 @@ local function find_loaded_buffer(target_canon, target_abs)
   return nil
 end
 
+local function is_normal_loaded_buf(bufnr)
+  if type(bufnr) ~= "number" or not vim.api.nvim_buf_is_valid(bufnr) or not vim.api.nvim_buf_is_loaded(bufnr) then
+    return false
+  end
+  if (vim.bo[bufnr].buftype or "") ~= "" then
+    return false
+  end
+  local ft = vim.bo[bufnr].filetype or ""
+  if ft == "loom-chat-input" or ft == "loom-prompt" then
+    return false
+  end
+  local name = vim.api.nvim_buf_get_name(bufnr)
+  if name == "" or name:match("^loom://") then
+    return false
+  end
+  return true
+end
+
+local function resolve_open_buffer_target(raw_path, opts)
+  if type(raw_path) ~= "string" or raw_path == "" or raw_path:find("\0", 1, true) then
+    return nil
+  end
+
+  local root_abs, root_canon = get_workspace_root(opts)
+
+  local function make_resolved(bufnr)
+    local bname = vim.api.nvim_buf_get_name(bufnr)
+    local b_abs = normalize_path(vim.fn.fnamemodify(bname, ":p"))
+    local b_canon = canonical_path(b_abs)
+    return {
+      abs = b_abs,
+      canon = b_canon,
+      rel = make_relpath(b_canon, root_canon),
+      root_abs = root_abs,
+      root_canon = root_canon,
+      bufnr = bufnr,
+    }
+  end
+
+  if is_absolute_path(raw_path) then
+    local cand_abs = normalize_path(vim.fn.fnamemodify(raw_path, ":p"))
+    local cand_canon = canonical_path(cand_abs)
+    for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
+      if is_normal_loaded_buf(bufnr) then
+        local bname = vim.api.nvim_buf_get_name(bufnr)
+        local b_abs = normalize_path(vim.fn.fnamemodify(bname, ":p"))
+        if b_abs == cand_abs or b_abs == cand_canon or canonical_path(b_abs) == cand_canon then
+          return make_resolved(bufnr)
+        end
+      end
+    end
+  end
+
+  if not raw_path:find("/", 1, true) and not raw_path:find("\\", 1, true) then
+    local active_buf = context.resolve_editor_buf(type(opts) == "table" and opts.origin_win or nil)
+    if active_buf and is_normal_loaded_buf(active_buf) then
+      local bname = vim.api.nvim_buf_get_name(active_buf)
+      if vim.fs.basename(bname) == raw_path then
+        return make_resolved(active_buf)
+      end
+    end
+  end
+
+  return nil
+end
+
 local function parse_integer(val, field_name)
   local n = tonumber(val)
   if n == nil or n ~= math.floor(n) then
@@ -330,7 +396,7 @@ local function collect_files_recursive(dir_canon, root_canon, max_depth, max_ent
     end
 
     for name, entry_type in iter do
-      if not SKIP_ENTRIES[name] then
+      if not SKIP_ENTRIES[name] and name:sub(1, 1) ~= "." then
         entries[#entries + 1] = { name = name, type = entry_type }
       end
     end
@@ -441,8 +507,24 @@ local function handle_read_file(args, opts, finish)
   end
 
   local resolved, err = resolve_workspace_path(args.path, opts)
-  if not resolved then
-    return finish(err, true)
+  local loaded_buf = nil
+  if resolved then
+    loaded_buf = find_loaded_buffer(resolved.canon, resolved.abs)
+    if not loaded_buf and not uv.fs_stat(resolved.canon) then
+      local open_target = resolve_open_buffer_target(args.path, opts)
+      if open_target then
+        resolved = open_target
+        loaded_buf = open_target.bufnr
+      end
+    end
+  else
+    local open_target = resolve_open_buffer_target(args.path, opts)
+    if open_target then
+      resolved = open_target
+      loaded_buf = open_target.bufnr
+    else
+      return finish(err, true)
+    end
   end
 
   local start_line = 1
@@ -467,7 +549,6 @@ local function handle_read_file(args, opts, finish)
   end
 
   local lines = nil
-  local loaded_buf = find_loaded_buffer(resolved.canon, resolved.abs)
   if loaded_buf then
     lines = vim.api.nvim_buf_get_lines(loaded_buf, 0, -1, false)
   else
@@ -848,8 +929,24 @@ local function handle_edit_buffer(args, opts, finish)
   end
 
   local resolved, err = resolve_workspace_path(args.path, opts)
-  if not resolved then
-    return finish(err, true)
+  local bufnr = nil
+  if resolved then
+    bufnr = find_loaded_buffer(resolved.canon, resolved.abs)
+    if not bufnr and not uv.fs_stat(resolved.canon) then
+      local open_target = resolve_open_buffer_target(args.path, opts)
+      if open_target then
+        resolved = open_target
+        bufnr = open_target.bufnr
+      end
+    end
+  else
+    local open_target = resolve_open_buffer_target(args.path, opts)
+    if open_target then
+      resolved = open_target
+      bufnr = open_target.bufnr
+    else
+      return finish(err, true)
+    end
   end
 
   local st = uv.fs_stat(resolved.canon)
@@ -857,7 +954,6 @@ local function handle_edit_buffer(args, opts, finish)
     return finish(string.format("Path is a directory, not a file: %s", args.path), true)
   end
 
-  local bufnr = find_loaded_buffer(resolved.canon, resolved.abs)
   if not bufnr then
     bufnr = vim.fn.bufadd(resolved.abs)
     if not bufnr or bufnr <= 0 or not vim.api.nvim_buf_is_valid(bufnr) then

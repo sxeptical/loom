@@ -1,5 +1,8 @@
 local config = require("loom.config")
+local context = require("loom.context")
 local providers = require("loom.providers")
+
+local uv = vim.uv or vim.loop
 
 local M = {}
 
@@ -15,26 +18,84 @@ local function run_on_main(fn)
   end
 end
 
-local function is_editor_buf(bufnr)
-  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
-    return false
+local function get_origin_win()
+  local ui = package.loaded["loom.agent.ui"]
+  if type(ui) == "table" and type(ui.get_origin_win) == "function" then
+    local origin_win = ui.get_origin_win()
+    if origin_win and vim.api.nvim_win_is_valid(origin_win) then
+      return origin_win
+    end
   end
-  local bt = vim.bo[bufnr].buftype or ""
-  if bt ~= "" then
-    return false
-  end
-  local ft = vim.bo[bufnr].filetype or ""
-  if ft == "loom-chat-input" or ft == "loom-prompt" then
-    return false
-  end
-  local name = vim.api.nvim_buf_get_name(bufnr)
-  if name:match("^loom://") then
-    return false
-  end
-  return true
+  return nil
 end
 
-local function get_active_editor_info(opts)
+local function normalize_path(path)
+  if type(path) ~= "string" or path == "" then
+    return ""
+  end
+  local norm = vim.fs.normalize(path)
+  if #norm > 1 then
+    norm = norm:gsub("/+$", "")
+    if norm == "" then
+      norm = "/"
+    end
+  end
+  return norm
+end
+
+local function canonical_path(path)
+  local norm = normalize_path(path)
+  if norm == "" then
+    return ""
+  end
+  local real = uv.fs_realpath(norm)
+  if real then
+    return normalize_path(real)
+  end
+  return norm
+end
+
+local function format_path_for_cwd(filepath, cwd)
+  if type(filepath) ~= "string" or filepath == "" then
+    return "[No Name]", false
+  end
+
+  local abs_path = normalize_path(vim.fn.fnamemodify(filepath, ":p"))
+  local root_norm = (type(cwd) == "string" and cwd ~= "") and normalize_path(vim.fn.fnamemodify(cwd, ":p")) or ""
+  if root_norm == "" then
+    return abs_path, false
+  end
+
+  if abs_path == root_norm then
+    return ".", false
+  end
+  if root_norm == "/" then
+    if abs_path:sub(1, 1) == "/" then
+      return abs_path:sub(2), false
+    end
+  elseif abs_path:sub(1, #root_norm + 1) == (root_norm .. "/") then
+    return abs_path:sub(#root_norm + 2), false
+  end
+
+  local canon = canonical_path(abs_path)
+  local root_canon = canonical_path(root_norm)
+  if root_canon ~= "" then
+    if canon == root_canon then
+      return ".", false
+    end
+    if root_canon == "/" then
+      if canon:sub(1, 1) == "/" then
+        return canon:sub(2), false
+      end
+    elseif canon:sub(1, #root_canon + 1) == (root_canon .. "/") then
+      return canon:sub(#root_canon + 2), false
+    end
+  end
+
+  return abs_path, true
+end
+
+local function get_active_editor_info(opts, origin_win)
   if type(opts) == "table" and type(opts.get_context) == "function" then
     local ok, ctx = pcall(opts.get_context)
     if ok and type(ctx) == "table" then
@@ -42,54 +103,42 @@ local function get_active_editor_info(opts)
     end
   end
 
-  local cur_buf = vim.api.nvim_get_current_buf()
-  if is_editor_buf(cur_buf) then
-    return {
-      bufnr = cur_buf,
-      filepath = vim.api.nvim_buf_get_name(cur_buf),
-      filetype = vim.bo[cur_buf].filetype or "",
-    }
+  local bufnr, win = context.resolve_editor_buf(origin_win)
+  if not bufnr then
+    return nil
   end
 
-  -- If currently focused in the agent sidebar, prefer the recorded origin window.
-  local ui = package.loaded["loom.agent.ui"]
-  if type(ui) == "table" and type(ui.get_origin_win) == "function" then
-    local origin_win = ui.get_origin_win()
-    if origin_win and vim.api.nvim_win_is_valid(origin_win) then
-      local buf = vim.api.nvim_win_get_buf(origin_win)
-      if is_editor_buf(buf) then
-        return {
-          bufnr = buf,
-          filepath = vim.api.nvim_buf_get_name(buf),
-          filetype = vim.bo[buf].filetype or "",
-        }
-      end
+  local cursor_line = 1
+  local target_win = win
+  if not (target_win and vim.api.nvim_win_is_valid(target_win)) then
+    local bwin = vim.fn.bufwinid(bufnr)
+    if type(bwin) == "number" and bwin ~= -1 and vim.api.nvim_win_is_valid(bwin) then
+      target_win = bwin
+    end
+  end
+  if target_win and vim.api.nvim_win_is_valid(target_win) then
+    local ok_pos, pos = pcall(vim.api.nvim_win_get_cursor, target_win)
+    if ok_pos and type(pos) == "table" and type(pos[1]) == "number" then
+      cursor_line = pos[1]
     end
   end
 
-  -- Fallback: inspect other windows in the current tabpage for a normal editor buffer.
-  local ok_wins, wins = pcall(vim.api.nvim_tabpage_list_wins, 0)
-  if ok_wins and type(wins) == "table" then
-    for _, win in ipairs(wins) do
-      if vim.api.nvim_win_is_valid(win) then
-        local buf = vim.api.nvim_win_get_buf(win)
-        if is_editor_buf(buf) then
-          return {
-            bufnr = buf,
-            filepath = vim.api.nvim_buf_get_name(buf),
-            filetype = vim.bo[buf].filetype or "",
-          }
-        end
-      end
-    end
-  end
+  local line_count = vim.api.nvim_buf_is_loaded(bufnr) and vim.api.nvim_buf_line_count(bufnr) or 0
 
-  return nil
+  return {
+    bufnr = bufnr,
+    win = target_win,
+    filepath = vim.api.nvim_buf_get_name(bufnr),
+    filetype = vim.bo[bufnr].filetype or "",
+    cursor_line = cursor_line,
+    line_count = line_count,
+    modified = vim.bo[bufnr].modified == true,
+  }
 end
 
-local function build_system_prompt(cwd, editor_info, custom_prompt)
+local function build_system_prompt(cwd, origin_win, editor_info, custom_prompt)
   if type(custom_prompt) == "function" then
-    local ok, text = pcall(custom_prompt, { cwd = cwd, editor = editor_info })
+    local ok, text = pcall(custom_prompt, { cwd = cwd, origin_win = origin_win, editor = editor_info })
     if ok and type(text) == "string" and text ~= "" then
       return text
     end
@@ -103,20 +152,62 @@ local function build_system_prompt(cwd, editor_info, custom_prompt)
     "Inspect relevant files before making changes. Use edit_buffer to propose code edits as inline diff reviews.",
     "Keep responses concise, accurate, and directly focused on the user's request.",
     "",
-    "Workspace cwd: " .. tostring(cwd),
+    "Workspace root: " .. tostring(cwd),
   }
 
+  local active_bufnr = nil
   if type(editor_info) == "table" then
+    active_bufnr = editor_info.bufnr
     local filepath = type(editor_info.filepath) == "string" and editor_info.filepath or ""
     local filetype = type(editor_info.filetype) == "string" and editor_info.filetype or ""
-    if filepath ~= "" and filetype ~= "" then
-      lines[#lines + 1] = string.format("Active file: %s (%s)", filepath, filetype)
-    elseif filepath ~= "" then
-      lines[#lines + 1] = string.format("Active file: %s", filepath)
-    elseif filetype ~= "" then
-      lines[#lines + 1] = string.format("Active buffer filetype: %s", filetype)
+    local display_path, outside_cwd = format_path_for_cwd(filepath, cwd)
+
+    local meta = {}
+    if filetype ~= "" then
+      meta[#meta + 1] = filetype
+    end
+    if type(editor_info.cursor_line) == "number" then
+      meta[#meta + 1] = string.format("L%d", editor_info.cursor_line)
+    end
+    if type(editor_info.line_count) == "number" then
+      meta[#meta + 1] = string.format("%d lines", editor_info.line_count)
+    end
+    if editor_info.modified == true then
+      meta[#meta + 1] = "modified"
+    end
+    if outside_cwd then
+      meta[#meta + 1] = "outside workspace root"
+    end
+
+    if #meta > 0 then
+      lines[#lines + 1] = string.format("Active file: %s (%s)", display_path, table.concat(meta, ", "))
+    else
+      lines[#lines + 1] = string.format("Active file: %s", display_path)
     end
   end
+
+  local open_bufs = context.get_open_buffers(cwd)
+  local other_paths = {}
+  for _, info in ipairs(open_bufs) do
+    if info.bufnr ~= active_bufnr and type(info.path) == "string" and info.path ~= "" then
+      local label = (type(info.relpath) == "string" and info.relpath ~= "") and info.relpath or info.path
+      if info.modified then
+        label = label .. " [modified]"
+      end
+      other_paths[#other_paths + 1] = label
+    end
+  end
+
+  if #other_paths > 0 then
+    lines[#lines + 1] = "Other open buffers:"
+    for _, p in ipairs(other_paths) do
+      lines[#lines + 1] = "- " .. p
+    end
+  end
+
+  lines[#lines + 1] = ""
+  lines[#lines + 1] =
+    "When the user asks to add, edit, refactor, or explain code without naming a file, assume they mean the active file above and use read_file / edit_buffer on it directly."
 
   return table.concat(lines, "\n")
 end
@@ -155,7 +246,7 @@ function M.create_session(opts)
     return (not cancelled) and (run_id == id) and (status ~= "idle")
   end
 
-  local function resolve_cwd()
+  local function resolve_cwd(origin_win)
     if type(opts.cwd) == "function" then
       local ok, val = pcall(opts.cwd)
       if ok and type(val) == "string" and val ~= "" then
@@ -164,7 +255,7 @@ function M.create_session(opts)
     elseif type(opts.cwd) == "string" and opts.cwd ~= "" then
       return opts.cwd
     end
-    return vim.fn.getcwd()
+    return context.detect_workspace_root(nil, { origin_win = origin_win })
   end
 
   local function resolve_max_turns()
@@ -185,9 +276,9 @@ function M.create_session(opts)
     return require("loom.agent.tools")
   end
 
-  local function build_full_messages(cwd)
-    local editor_info = get_active_editor_info(opts)
-    local sys_prompt = build_system_prompt(cwd, editor_info, opts.system_prompt)
+  local function build_full_messages(cwd, origin_win)
+    local editor_info = get_active_editor_info(opts, origin_win)
+    local sys_prompt = build_system_prompt(cwd, origin_win, editor_info, opts.system_prompt)
     local full = {
       { role = "system", content = sys_prompt },
     }
@@ -210,14 +301,14 @@ function M.create_session(opts)
     end
   end
 
-  local function run_turn(id, turn, max_turns, callbacks)
+  local function run_turn(id, turn, max_turns, callbacks, turn_cwd, origin_win)
     if not is_active(id) then
       return
     end
 
     status = "running"
-    local cwd = resolve_cwd()
-    local full_messages = build_full_messages(cwd)
+    local cwd = turn_cwd or resolve_cwd(origin_win)
+    local full_messages = build_full_messages(cwd, origin_win)
 
     local tools_mod = resolve_tools()
     local tool_defs = type(tools_mod.definitions) == "function" and tools_mod.definitions() or {}
@@ -255,7 +346,7 @@ function M.create_session(opts)
 
           idx = idx + 1
           if idx > #tool_calls then
-            run_turn(id, turn + 1, max_turns, callbacks)
+            run_turn(id, turn + 1, max_turns, callbacks, cwd, origin_win)
             return
           end
 
@@ -274,12 +365,10 @@ function M.create_session(opts)
           if type(opts.auto_approve) == "boolean" then
             tool_opts.auto_approve = opts.auto_approve
           end
-          local ui = package.loaded["loom.agent.ui"]
-          if type(ui) == "table" and type(ui.get_origin_win) == "function" then
-            local origin_win = ui.get_origin_win()
-            if origin_win and vim.api.nvim_win_is_valid(origin_win) then
-              tool_opts.origin_win = origin_win
-            end
+          local effective_origin_win = (origin_win and vim.api.nvim_win_is_valid(origin_win)) and origin_win
+            or get_origin_win()
+          if effective_origin_win then
+            tool_opts.origin_win = effective_origin_win
           end
 
           local cb_called = false
@@ -475,7 +564,9 @@ function M.create_session(opts)
     active_callbacks = callbacks
 
     local max_turns = resolve_max_turns()
-    run_turn(my_id, 1, max_turns, callbacks)
+    local origin_win = get_origin_win()
+    local turn_cwd = resolve_cwd(origin_win)
+    run_turn(my_id, 1, max_turns, callbacks, turn_cwd, origin_win)
 
     return true
   end
