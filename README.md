@@ -361,6 +361,7 @@ Opens centered with the active model highlighted (`● <model>  [active]` via `L
 | `q` | `n` | `loom://chat` | Close sidebar | — |
 | `R` | `n` | `loom://chat` | Reset agent session and clear transcript | — |
 | `A` | `n` | `loom://chat` | Toggle agent auto-approve mode | — |
+| `i` / `a` / `I` / `o` / `O` / `<CR>` | `n` | `loom://chat` | Jump to `loom://input` and enter Insert mode | — |
 | `<C-c>` | `n` | `loom://chat` | Stop active agent generation | — |
 
 ---
@@ -399,6 +400,16 @@ All highlight groups are defined with `default = true` and re-applied on `ColorS
 | `LoomReviewAccept` | `DiagnosticOk` | `✓ Yes [<key>]` pill in the floating inline diff review bar |
 | `LoomReviewReject` | `DiagnosticError` | `✗ No [<key>]` pill in the floating inline diff review bar |
 | `LoomReviewRefine` | `DiagnosticInfo` | `↻ Refine [<key>]` pill in the floating inline diff review bar |
+| `LoomChatNormal` | `NormalFloat` | Background and text of the agent chat and input sidebar panes |
+| `LoomChatWinbar` | `Title` | Title accent in the chat header and prompt divider winbars |
+| `LoomChatUser` | `Function` | User role header (`## You`) and shortcut keys in the chat sidebar |
+| `LoomChatAssistant` | `DiagnosticOk` | Assistant role header (`## Loom`) and thinking indicator |
+| `LoomChatTool` | `Comment` | Tool call log lines (`> Tool: ...`) in the chat transcript |
+| `LoomChatToolOk` | `DiagnosticOk` | Success checkmark (`✓`) on completed tool call lines |
+| `LoomChatToolErr` | `DiagnosticError` | Failure icon (`✗`) and error lines in the chat transcript |
+| `LoomChatDivider` | `FloatBorder` | Horizontal turn and welcome-card dividers in the chat sidebar |
+| `LoomChatPlaceholder` | `Comment` | Virtual placeholder text in the empty chat prompt input pane |
+| `LoomChatAutoBadge` | `DiagnosticWarn` | `[AUTO]` mode badge, selection badge, and running tool indicator |
 
 ---
 

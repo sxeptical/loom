@@ -4,10 +4,17 @@ local loop = require("loom.agent.loop")
 
 local M = {}
 
+local uv = vim.uv or vim.loop
+
 local CHAT_BUF_NAME = "loom://chat"
 local INPUT_BUF_NAME = "loom://input"
 local DEFAULT_WIDTH = 50
 local INPUT_HEIGHT = 4
+
+local CHAT_UI_NS = vim.api.nvim_create_namespace("loom_chat_ui")
+local INPUT_UI_NS = vim.api.nvim_create_namespace("loom_chat_input")
+local SPINNER_FRAMES = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
+local SPINNER_INTERVAL_MS = 100
 
 local state = {
   opts = {},
@@ -20,6 +27,12 @@ local state = {
   pending_selection = nil,
   resetting = false,
   on_cancel_hook = nil,
+  welcome_extmark_id = nil,
+  spinner_extmark_id = nil,
+  spinner_timer = nil,
+  spinner_idx = 1,
+  activity = nil,
+  user_turn_count = 0,
 }
 
 local function run_on_main(fn)
@@ -149,6 +162,12 @@ local function attach_chat_keymaps(buf)
   vim.keymap.set("n", "A", function()
     M.toggle_auto_approve()
   end, vim.tbl_extend("force", kopts, { desc = "Loom chat: toggle auto-approve mode" }))
+
+  for _, key in ipairs({ "i", "a", "I", "o", "O", "<CR>" }) do
+    vim.keymap.set("n", key, function()
+      M.focus_input(true)
+    end, vim.tbl_extend("force", kopts, { desc = "Loom chat: focus prompt input" }))
+  end
 end
 
 local function attach_input_keymaps(buf)
@@ -168,6 +187,363 @@ local function attach_input_keymaps(buf)
   vim.keymap.set("n", "q", function()
     M.close()
   end, vim.tbl_extend("force", kopts, { desc = "Loom chat: close sidebar" }))
+end
+
+local function truncate_str(s, max_len)
+  if type(s) ~= "string" then
+    s = tostring(s or "")
+  end
+  if #s <= max_len then
+    return s
+  end
+  return s:sub(1, math.max(1, max_len - 3)) .. "..."
+end
+
+local function escape_statusline(s)
+  return tostring(s or ""):gsub("%%", "%%%%")
+end
+
+local function is_buf_empty(buf)
+  local count = vim.api.nvim_buf_line_count(buf)
+  if count == 0 then
+    return true
+  end
+  if count == 1 then
+    local first = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ""
+    return first == ""
+  end
+  return false
+end
+
+local function get_provider_model_labels()
+  local provider = config.get_provider()
+  local pname = (type(provider) == "table" and type(provider.name) == "string" and provider.name ~= "")
+      and provider.name
+    or "loom"
+  local model = (type(provider) == "table" and type(provider.model) == "string" and provider.model ~= "")
+      and provider.model
+    or "default"
+  return pname, model
+end
+
+local function get_active_context_labels()
+  local file_label = nil
+  local ok_buf, editor_buf = pcall(context.resolve_editor_buf, state.origin_win)
+  if ok_buf and is_valid_buf(editor_buf) then
+    local name = vim.api.nvim_buf_get_name(editor_buf)
+    if type(name) == "string" and name ~= "" then
+      local tail = vim.fn.fnamemodify(name, ":t")
+      if tail ~= "" then
+        file_label = tail
+      end
+    end
+  end
+
+  local project_label = nil
+  local ok_root, root = pcall(context.detect_workspace_root, ok_buf and editor_buf or nil, {
+    origin_win = state.origin_win,
+  })
+  if ok_root and type(root) == "string" and root ~= "" then
+    local tail = vim.fn.fnamemodify(root, ":t")
+    project_label = (tail ~= "") and tail or root
+  end
+
+  return file_label, project_label
+end
+
+local function build_chat_winbar()
+  local _, model_name = get_provider_model_labels()
+  local file_label, project_label = get_active_context_labels()
+
+  local model_part = escape_statusline(truncate_str(model_name, 28))
+  local mode_badge = config.is_auto_approve()
+      and "%#LoomChatAutoBadge#[AUTO]%*"
+    or "%#Comment#[ASK]%*"
+
+  local ctx_target = file_label or project_label or ""
+  local ctx_part = ""
+  if ctx_target ~= "" then
+    ctx_part = "  %#Comment#" .. escape_statusline(truncate_str(ctx_target, 24)) .. "%*"
+  end
+
+  local activity_part = ""
+  if type(state.activity) == "table" then
+    if state.activity.kind == "tool" then
+      local tname = (type(state.activity.name) == "string" and state.activity.name ~= "")
+          and truncate_str(state.activity.name, 16)
+        or "tool"
+      activity_part = "  %#LoomChatAutoBadge#⚙ " .. escape_statusline(tname) .. "%*"
+    else
+      local frame = SPINNER_FRAMES[state.spinner_idx] or SPINNER_FRAMES[1]
+      activity_part = "  %#LoomChatAssistant#" .. frame .. " thinking%*"
+    end
+  end
+
+  return string.format(
+    " %%#LoomChatWinbar#✦ Loom%%* · %s  %s%s%s ",
+    model_part,
+    mode_badge,
+    ctx_part,
+    activity_part
+  )
+end
+
+local function build_input_winbar()
+  local sel_part = ""
+  if type(state.pending_selection) == "table" then
+    local s = tonumber(state.pending_selection.start_line) or 1
+    local e = tonumber(state.pending_selection.end_line) or s
+    sel_part = string.format(" %%#LoomChatAutoBadge#[L%d-L%d]%%*", s, e)
+  end
+  return string.format(
+    " %%#LoomChatWinbar#❯ Prompt%%*%s  %%#Comment#(<CR> send · <C-j> newline · A auto · R reset · q close)%%* ",
+    sel_part
+  )
+end
+
+local function refresh_winbars()
+  if is_valid_win(state.chat_win) then
+    pcall(function()
+      vim.wo[state.chat_win].winbar = build_chat_winbar()
+    end)
+  end
+  if is_valid_win(state.input_win) then
+    pcall(function()
+      vim.wo[state.input_win].winbar = build_input_winbar()
+    end)
+  end
+end
+
+local function clear_welcome()
+  if state.welcome_extmark_id and is_valid_buf(state.chat_buf) then
+    pcall(vim.api.nvim_buf_del_extmark, state.chat_buf, CHAT_UI_NS, state.welcome_extmark_id)
+  end
+  state.welcome_extmark_id = nil
+end
+
+local function render_welcome()
+  if not is_valid_buf(state.chat_buf) then
+    return
+  end
+  if not is_buf_empty(state.chat_buf) then
+    clear_welcome()
+    return
+  end
+  clear_welcome()
+
+  local pname, model_name = get_provider_model_labels()
+  local file_label, project_label = get_active_context_labels()
+  local div_w = math.max(20, math.min(38, get_sidebar_width() - 6))
+
+  local virt_lines = {
+    { { "", "LoomChatNormal" } },
+    {
+      { "  ✦ Loom", "LoomChatWinbar" },
+      { string.format("  ·  %s / %s", pname, model_name), "Comment" },
+    },
+    { { "  " .. string.rep("─", div_w), "LoomChatDivider" } },
+    {
+      { "  Workspace: ", "Comment" },
+      { (project_label and project_label ~= "") and project_label or ".", "LoomChatUser" },
+    },
+  }
+  if file_label and file_label ~= "" then
+    virt_lines[#virt_lines + 1] = {
+      { "  Active:    ", "Comment" },
+      { file_label, "LoomChatAssistant" },
+    }
+  end
+  virt_lines[#virt_lines + 1] = { { "", "LoomChatNormal" } }
+  virt_lines[#virt_lines + 1] = { { "  Shortcuts", "LoomChatWinbar" } }
+  virt_lines[#virt_lines + 1] = {
+    { "  <CR>", "LoomChatUser" },
+    { " send  ·  ", "Comment" },
+    { "<C-j>", "LoomChatUser" },
+    { " newline", "Comment" },
+  }
+  virt_lines[#virt_lines + 1] = {
+    { "  A", "LoomChatUser" },
+    { " auto mode  ·  ", "Comment" },
+    { "R", "LoomChatUser" },
+    { " reset  ·  ", "Comment" },
+    { "q", "LoomChatUser" },
+    { " close", "Comment" },
+  }
+
+  local ok, id = pcall(vim.api.nvim_buf_set_extmark, state.chat_buf, CHAT_UI_NS, 0, 0, {
+    virt_lines = virt_lines,
+    virt_lines_above = false,
+  })
+  if ok then
+    state.welcome_extmark_id = id
+  end
+end
+
+local function update_input_placeholder()
+  if not is_valid_buf(state.input_buf) then
+    return
+  end
+  vim.api.nvim_buf_clear_namespace(state.input_buf, INPUT_UI_NS, 0, -1)
+  if not is_buf_empty(state.input_buf) then
+    return
+  end
+  local file_label = get_active_context_labels()
+  local text = (file_label and file_label ~= "")
+      and ("Ask Loom about " .. file_label .. "...")
+    or "Ask Loom anything..."
+  pcall(vim.api.nvim_buf_set_extmark, state.input_buf, INPUT_UI_NS, 0, 0, {
+    virt_text = { { text, "LoomChatPlaceholder" } },
+    virt_text_pos = "overlay",
+    hl_mode = "combine",
+  })
+end
+
+local function clear_spinner_extmark()
+  if state.spinner_extmark_id and is_valid_buf(state.chat_buf) then
+    pcall(vim.api.nvim_buf_del_extmark, state.chat_buf, CHAT_UI_NS, state.spinner_extmark_id)
+  end
+  state.spinner_extmark_id = nil
+end
+
+local function render_activity_extmark()
+  clear_spinner_extmark()
+  if type(state.activity) ~= "table" or not is_valid_buf(state.chat_buf) then
+    return
+  end
+  local last_row = math.max(0, vim.api.nvim_buf_line_count(state.chat_buf) - 1)
+  local virt_lines
+  if state.activity.kind == "tool" then
+    local label = string.format("⚙ Running %s...", tostring(state.activity.name or "tool"))
+    virt_lines = { { { label, "LoomChatAutoBadge" } } }
+  else
+    local frame = SPINNER_FRAMES[state.spinner_idx] or SPINNER_FRAMES[1]
+    virt_lines = { { { frame .. " Loom is thinking...", "LoomChatAssistant" } } }
+  end
+  local ok, id = pcall(vim.api.nvim_buf_set_extmark, state.chat_buf, CHAT_UI_NS, last_row, 0, {
+    virt_lines = virt_lines,
+    virt_lines_above = false,
+  })
+  if ok then
+    state.spinner_extmark_id = id
+  end
+end
+
+local function stop_spinner_timer()
+  local timer = state.spinner_timer
+  state.spinner_timer = nil
+  if timer then
+    pcall(timer.stop, timer)
+    if type(timer.is_closing) == "function" then
+      local ok_closing, closing = pcall(timer.is_closing, timer)
+      if not (ok_closing and closing) then
+        pcall(timer.close, timer)
+      end
+    else
+      pcall(timer.close, timer)
+    end
+  end
+end
+
+local function stop_activity()
+  state.activity = nil
+  stop_spinner_timer()
+  clear_spinner_extmark()
+  refresh_winbars()
+end
+
+local function start_activity(kind, tool_name)
+  state.activity = { kind = kind or "thinking", name = tool_name }
+  render_activity_extmark()
+  refresh_winbars()
+
+  if not state.spinner_timer and uv and type(uv.new_timer) == "function" then
+    local timer = uv.new_timer()
+    if timer then
+      state.spinner_timer = timer
+      timer:start(
+        SPINNER_INTERVAL_MS,
+        SPINNER_INTERVAL_MS,
+        vim.schedule_wrap(function()
+          if state.spinner_timer ~= timer or type(state.activity) ~= "table" or not is_valid_buf(state.chat_buf) then
+            stop_activity()
+            return
+          end
+          state.spinner_idx = (state.spinner_idx % #SPINNER_FRAMES) + 1
+          render_activity_extmark()
+          refresh_winbars()
+        end)
+      )
+    end
+  end
+end
+
+local function style_chat_line(row, kind, opts)
+  if type(row) ~= "number" or not is_valid_buf(state.chat_buf) then
+    return nil
+  end
+  opts = opts or {}
+  if type(opts.prev_extmark_id) == "number" then
+    pcall(vim.api.nvim_buf_del_extmark, state.chat_buf, CHAT_UI_NS, opts.prev_extmark_id)
+  end
+
+  local count = vim.api.nvim_buf_line_count(state.chat_buf)
+  if row < 0 or row >= count then
+    return nil
+  end
+
+  local ext_opts = nil
+  if kind == "user" then
+    ext_opts = {
+      line_hl_group = "LoomChatUser",
+      virt_text = { { " ❯", "LoomChatUser" } },
+      virt_text_pos = "eol",
+    }
+    if opts.divider then
+      local div_w = math.max(16, get_sidebar_width() - 4)
+      ext_opts.virt_lines = { { { string.rep("─", div_w), "LoomChatDivider" } } }
+      ext_opts.virt_lines_above = true
+    end
+  elseif kind == "assistant" then
+    ext_opts = {
+      line_hl_group = "LoomChatAssistant",
+      virt_text = { { " ✦", "LoomChatAssistant" } },
+      virt_text_pos = "eol",
+    }
+  elseif kind == "tool_start" then
+    ext_opts = {
+      line_hl_group = "LoomChatTool",
+      virt_text = { { " ⚙", "LoomChatAutoBadge" } },
+      virt_text_pos = "eol",
+    }
+  elseif kind == "tool_ok" then
+    ext_opts = {
+      line_hl_group = "LoomChatTool",
+      virt_text = { { " ✓", "LoomChatToolOk" } },
+      virt_text_pos = "eol",
+    }
+  elseif kind == "tool_err" then
+    ext_opts = {
+      line_hl_group = "LoomChatTool",
+      virt_text = { { " ✗", "LoomChatToolErr" } },
+      virt_text_pos = "eol",
+    }
+  elseif kind == "error" then
+    ext_opts = {
+      line_hl_group = "LoomChatToolErr",
+      virt_text = { { " ✗", "LoomChatToolErr" } },
+      virt_text_pos = "eol",
+    }
+  elseif kind == "note" then
+    ext_opts = {
+      line_hl_group = "Comment",
+    }
+  end
+
+  if not ext_opts then
+    return nil
+  end
+  local ok, id = pcall(vim.api.nvim_buf_set_extmark, state.chat_buf, CHAT_UI_NS, row, 0, ext_opts)
+  return ok and id or nil
 end
 
 local function ensure_chat_buf()
@@ -191,6 +567,17 @@ local function ensure_chat_buf()
   vim.bo[buf].filetype = "markdown"
   vim.bo[buf].modifiable = false
   vim.bo[buf].modified = false
+
+  local group = vim.api.nvim_create_augroup("LoomChatLifecycle_" .. buf, { clear = true })
+  vim.api.nvim_create_autocmd("BufWipeout", {
+    group = group,
+    buffer = buf,
+    callback = function()
+      stop_activity()
+      state.welcome_extmark_id = nil
+      state.spinner_extmark_id = nil
+    end,
+  })
 
   attach_chat_keymaps(buf)
   return buf
@@ -217,6 +604,15 @@ local function ensure_input_buf()
   vim.bo[buf].filetype = "loom-chat-input"
   vim.bo[buf].modifiable = true
   vim.bo[buf].modified = false
+
+  local group = vim.api.nvim_create_augroup("LoomChatInputPlaceholder_" .. buf, { clear = true })
+  vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
+    group = group,
+    buffer = buf,
+    callback = function()
+      update_input_placeholder()
+    end,
+  })
 
   attach_input_keymaps(buf)
   return buf
@@ -251,21 +647,14 @@ local function scroll_chat_bottom()
 end
 
 local function is_chat_empty(buf)
-  local count = vim.api.nvim_buf_line_count(buf)
-  if count == 0 then
-    return true
-  end
-  if count == 1 then
-    local first = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ""
-    return first == ""
-  end
-  return false
+  return is_buf_empty(buf)
 end
 
 local function append_chat_block(lines, ensure_blank_before)
   if type(lines) ~= "table" or #lines == 0 then
     return nil
   end
+  clear_welcome()
   local start_row = with_writable_chat(function(buf)
     if is_chat_empty(buf) then
       vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
@@ -285,6 +674,9 @@ local function append_chat_block(lines, ensure_blank_before)
     vim.api.nvim_buf_set_lines(buf, count, count, false, to_add)
     return count + offset
   end)
+  if type(state.activity) == "table" then
+    render_activity_extmark()
+  end
   scroll_chat_bottom()
   return start_row
 end
@@ -293,6 +685,7 @@ local function append_stream_delta(delta)
   if type(delta) ~= "string" or delta == "" then
     return
   end
+  clear_welcome()
   local normalized = delta:gsub("\r\n", "\n"):gsub("\r", "\n")
   local parts = vim.split(normalized, "\n", { plain = true })
 
@@ -310,17 +703,10 @@ local function append_stream_delta(delta)
     end
     vim.api.nvim_buf_set_lines(buf, last_idx, count, false, replacement)
   end)
+  if type(state.activity) == "table" then
+    render_activity_extmark()
+  end
   scroll_chat_bottom()
-end
-
-local function truncate_str(s, max_len)
-  if type(s) ~= "string" then
-    s = tostring(s or "")
-  end
-  if #s <= max_len then
-    return s
-  end
-  return s:sub(1, math.max(1, max_len - 3)) .. "..."
 end
 
 local function format_tool_args(tc)
@@ -396,6 +782,8 @@ local function format_tool_summary(result_str, is_err)
 end
 
 local function apply_sidebar_win_opts(chat_win, input_win)
+  local winhl = "Normal:LoomChatNormal,NormalNC:LoomChatNormal"
+
   vim.wo[chat_win].wrap = true
   vim.wo[chat_win].linebreak = true
   vim.wo[chat_win].number = false
@@ -405,6 +793,9 @@ local function apply_sidebar_win_opts(chat_win, input_win)
   vim.wo[chat_win].winfixwidth = true
   vim.wo[chat_win].cursorline = false
   vim.wo[chat_win].spell = false
+  vim.wo[chat_win].fillchars = "eob: "
+  vim.wo[chat_win].statuscolumn = " "
+  vim.wo[chat_win].winhighlight = winhl
 
   vim.wo[input_win].wrap = true
   vim.wo[input_win].linebreak = true
@@ -416,6 +807,9 @@ local function apply_sidebar_win_opts(chat_win, input_win)
   vim.wo[input_win].winfixheight = true
   vim.wo[input_win].cursorline = false
   vim.wo[input_win].spell = false
+  vim.wo[input_win].fillchars = "eob: "
+  vim.wo[input_win].statuscolumn = " "
+  vim.wo[input_win].winhighlight = winhl
 end
 
 --- Return the recorded editor window from before the sidebar opened, if still valid.
@@ -433,10 +827,37 @@ function M.is_open()
   return is_valid_win(state.chat_win) and is_valid_win(state.input_win)
 end
 
+--- Refresh winbars, welcome card (when empty), and input placeholder.
+function M.refresh_ui()
+  refresh_winbars()
+  if is_valid_buf(state.chat_buf) and is_chat_empty(state.chat_buf) then
+    render_welcome()
+  end
+  update_input_placeholder()
+end
+
+--- Focus the chat input pane (opening the sidebar if needed) and optionally enter Insert mode.
+---@param start_insert boolean|nil Defaults to true
+---@return boolean focused
+function M.focus_input(start_insert)
+  if not M.is_open() then
+    M.open()
+  end
+  if not is_valid_win(state.input_win) then
+    return false
+  end
+  pcall(vim.api.nvim_set_current_win, state.input_win)
+  if start_insert ~= false then
+    pcall(vim.cmd, "startinsert!")
+  end
+  return true
+end
+
 --- Open the right-side 2-pane agent sidebar (or focus the input pane if already open).
 ---@return table { chat_buf, chat_win, input_buf, input_win }
 function M.open()
   if M.is_open() then
+    M.refresh_ui()
     pcall(vim.api.nvim_set_current_win, state.input_win)
     return {
       chat_buf = state.chat_buf,
@@ -480,6 +901,14 @@ function M.open()
   state.chat_win = chat_win
   state.input_win = input_win
 
+  local st = loop.status()
+  if st == "tool" then
+    start_activity("tool")
+  elseif st == "running" then
+    start_activity("thinking")
+  end
+
+  M.refresh_ui()
   scroll_chat_bottom()
   pcall(vim.api.nvim_set_current_win, input_win)
 
@@ -493,6 +922,8 @@ end
 
 --- Close the sidebar windows while keeping conversation history and transcript intact.
 function M.close()
+  stop_activity()
+
   local cur_win = vim.api.nvim_get_current_win()
   if cur_win == state.input_win or cur_win == state.chat_win then
     stop_insert_if_needed()
@@ -575,7 +1006,9 @@ function M.open_with_selection(opts)
   local info = M.open()
   state.pending_selection = ctx
 
-  append_chat_block({ format_selection_label(ctx) }, true)
+  local sel_row = append_chat_block({ format_selection_label(ctx) }, true)
+  style_chat_line(sel_row, "note")
+  refresh_winbars()
 
   local prompt = type(opts.prompt) == "string" and vim.trim(opts.prompt) or ""
   if prompt ~= "" then
@@ -628,6 +1061,7 @@ function M.send(prompt)
     if is_valid_win(state.input_win) then
       pcall(vim.api.nvim_win_set_cursor, state.input_win, { 1, 0 })
     end
+    update_input_placeholder()
   end
 
   local pending = state.pending_selection
@@ -640,16 +1074,20 @@ function M.send(prompt)
   for _, line in ipairs(vim.split(normalized_prompt, "\n", { plain = true })) do
     user_lines[#user_lines + 1] = line
   end
-  append_chat_block(user_lines, true)
+  state.user_turn_count = state.user_turn_count + 1
+  local user_row = append_chat_block(user_lines, true)
+  style_chat_line(user_row, "user", { divider = state.user_turn_count > 1 })
 
   local assistant_header_written = false
   local streaming_active_line = false
   local has_streamed_tokens = false
   local pending_tool_row = nil
+  local pending_tool_extmark_id = nil
 
   local function ensure_streaming_slot()
     if not assistant_header_written then
-      append_chat_block({ "## Loom", "" }, true)
+      local asst_row = append_chat_block({ "## Loom", "" }, true)
+      style_chat_line(asst_row, "assistant")
       assistant_header_written = true
       streaming_active_line = true
     elseif not streaming_active_line then
@@ -657,6 +1095,8 @@ function M.send(prompt)
       streaming_active_line = true
     end
   end
+
+  start_activity("thinking")
 
   local ok = session.send(payload, {
     on_token = function(delta)
@@ -677,6 +1117,8 @@ function M.send(prompt)
         local args_str = format_tool_args(tc)
         local line = string.format("> Tool: %s(%s) ...", name, args_str)
         pending_tool_row = append_chat_block({ line }, true)
+        pending_tool_extmark_id = style_chat_line(pending_tool_row, "tool_start")
+        start_activity("tool", name)
       end)
     end,
 
@@ -690,6 +1132,9 @@ function M.send(prompt)
         local line = string.format("> Tool: %s(%s) -> %s", name, args_str, summary)
 
         local replaced = false
+        local styled_row = nil
+        local prev_ext = pending_tool_extmark_id
+        pending_tool_extmark_id = nil
         if type(pending_tool_row) == "number" and is_valid_buf(state.chat_buf) then
           local row = pending_tool_row
           pending_tool_row = nil
@@ -700,15 +1145,21 @@ function M.send(prompt)
               if existing:sub(1, 8) == "> Tool: " then
                 vim.api.nvim_buf_set_lines(buf, row, row + 1, false, { line })
                 replaced = true
+                styled_row = row
               end
             end
           end)
         end
 
         if replaced then
+          style_chat_line(styled_row, is_err and "tool_err" or "tool_ok", { prev_extmark_id = prev_ext })
           scroll_chat_bottom()
         else
-          append_chat_block({ line }, true)
+          local new_row = append_chat_block({ line }, true)
+          style_chat_line(new_row, is_err and "tool_err" or "tool_ok")
+        end
+        if state.activity ~= nil then
+          start_activity("thinking")
         end
       end)
     end,
@@ -720,6 +1171,7 @@ function M.send(prompt)
           append_stream_delta(res.content)
         end
         streaming_active_line = false
+        stop_activity()
         scroll_chat_bottom()
       end)
     end,
@@ -727,19 +1179,23 @@ function M.send(prompt)
     on_error = function(err)
       run_on_main(function()
         streaming_active_line = false
+        stop_activity()
         local msg = type(err) == "table" and (err.message or vim.inspect(err)) or tostring(err)
-        append_chat_block({ "> Error: " .. tostring(msg) }, true)
+        local err_row = append_chat_block({ "> Error: " .. tostring(msg) }, true)
+        style_chat_line(err_row, "error")
       end)
     end,
 
     on_cancel = function()
       run_on_main(function()
         streaming_active_line = false
+        stop_activity()
         if state.resetting then
           return
         end
         if is_valid_buf(state.chat_buf) then
-          append_chat_block({ "_Stopped._" }, true)
+          local stop_row = append_chat_block({ "_Stopped._" }, true)
+          style_chat_line(stop_row, "note")
         end
         if type(state.on_cancel_hook) == "function" then
           state.on_cancel_hook()
@@ -747,6 +1203,10 @@ function M.send(prompt)
       end)
     end,
   })
+
+  if not ok then
+    stop_activity()
+  end
 
   return ok
 end
@@ -757,13 +1217,16 @@ function M.toggle_auto_approve()
   local enabled = config.set_auto_approve(not config.is_auto_approve())
   if is_valid_buf(state.chat_buf) then
     local note = enabled and "_Auto mode: ON (commands & edits auto-approved)_" or "_Auto mode: OFF_"
-    append_chat_block({ note }, true)
+    local note_row = append_chat_block({ note }, true)
+    style_chat_line(note_row, "note")
   end
+  refresh_winbars()
   return enabled
 end
 
 --- Stop the active agent run and append a `_Stopped._` note to the transcript.
 function M.stop()
+  stop_activity()
   local cancel_noted = false
   state.on_cancel_hook = function()
     cancel_noted = true
@@ -773,23 +1236,34 @@ function M.stop()
   state.on_cancel_hook = nil
 
   if not cancel_noted and is_valid_buf(state.chat_buf) then
-    append_chat_block({ "_Stopped._" }, true)
+    local stop_row = append_chat_block({ "_Stopped._" }, true)
+    style_chat_line(stop_row, "note")
   end
+  refresh_winbars()
 end
 
 --- Reset the agent loop session and clear the transcript buffer.
 function M.reset()
   state.pending_selection = nil
+  state.user_turn_count = 0
+  stop_activity()
   state.resetting = true
   local ok, err = pcall(loop.reset)
   state.resetting = false
 
   if is_valid_buf(state.chat_buf) then
+    vim.api.nvim_buf_clear_namespace(state.chat_buf, CHAT_UI_NS, 0, -1)
+    state.welcome_extmark_id = nil
+    state.spinner_extmark_id = nil
     with_writable_chat(function(buf)
       vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "" })
     end)
+    render_welcome()
     scroll_chat_bottom()
   end
+
+  refresh_winbars()
+  update_input_placeholder()
 
   if not ok then
     error(err)
@@ -806,6 +1280,7 @@ function M.get_state()
     input_buf = is_valid_buf(state.input_buf) and state.input_buf or nil,
     input_win = is_valid_win(state.input_win) and state.input_win or nil,
     pending_selection = state.pending_selection,
+    spinner_active = state.spinner_timer ~= nil,
     status = loop.status(),
   }
 end

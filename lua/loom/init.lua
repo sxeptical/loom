@@ -30,6 +30,16 @@ local function apply_highlights()
   vim.api.nvim_set_hl(0, "LoomReviewAccept", { link = "DiagnosticOk", default = true })
   vim.api.nvim_set_hl(0, "LoomReviewReject", { link = "DiagnosticError", default = true })
   vim.api.nvim_set_hl(0, "LoomReviewRefine", { link = "DiagnosticInfo", default = true })
+  vim.api.nvim_set_hl(0, "LoomChatNormal", { link = "NormalFloat", default = true })
+  vim.api.nvim_set_hl(0, "LoomChatWinbar", { link = "Title", default = true })
+  vim.api.nvim_set_hl(0, "LoomChatUser", { link = "Function", default = true })
+  vim.api.nvim_set_hl(0, "LoomChatAssistant", { link = "DiagnosticOk", default = true })
+  vim.api.nvim_set_hl(0, "LoomChatTool", { link = "Comment", default = true })
+  vim.api.nvim_set_hl(0, "LoomChatToolOk", { link = "DiagnosticOk", default = true })
+  vim.api.nvim_set_hl(0, "LoomChatToolErr", { link = "DiagnosticError", default = true })
+  vim.api.nvim_set_hl(0, "LoomChatDivider", { link = "FloatBorder", default = true })
+  vim.api.nvim_set_hl(0, "LoomChatPlaceholder", { link = "Comment", default = true })
+  vim.api.nvim_set_hl(0, "LoomChatAutoBadge", { link = "DiagnosticWarn", default = true })
 end
 
 function M._setup_highlights()
@@ -230,6 +240,10 @@ function M.select_model(role)
         if not ok then
           vim.notify(set_err or "loom: failed to set model", vim.log.levels.ERROR)
           return
+        end
+        local agent_ui = package.loaded["loom.agent.ui"]
+        if type(agent_ui) == "table" and type(agent_ui.refresh_ui) == "function" then
+          pcall(agent_ui.refresh_ui)
         end
         vim.notify(
           string.format("loom: set %s model to %s", target_role, choice),
@@ -469,8 +483,15 @@ function M._register_commands()
 
   vim.api.nvim_create_user_command("LoomAuto", function(cmd_opts)
     local arg = vim.trim(cmd_opts.args or ""):lower()
+    local function notify_refresh()
+      local agent_ui = package.loaded["loom.agent.ui"]
+      if type(agent_ui) == "table" and type(agent_ui.refresh_ui) == "function" then
+        pcall(agent_ui.refresh_ui)
+      end
+    end
     if arg == "" or arg == "toggle" then
       local enabled = config.set_auto_approve(not config.is_auto_approve())
+      notify_refresh()
       vim.notify(
         enabled and "loom: auto mode ON (commands & edits auto-approved)" or "loom: auto mode OFF",
         vim.log.levels.INFO
@@ -479,11 +500,13 @@ function M._register_commands()
     end
     if arg == "on" then
       config.set_auto_approve(true)
+      notify_refresh()
       vim.notify("loom: auto mode ON (commands & edits auto-approved)", vim.log.levels.INFO)
       return
     end
     if arg == "off" then
       config.set_auto_approve(false)
+      notify_refresh()
       vim.notify("loom: auto mode OFF", vim.log.levels.INFO)
       return
     end

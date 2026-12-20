@@ -521,4 +521,302 @@ describe("loom.agent.ui", function()
       assert_eq(plain_msg.content, "Plain question")
     end)
   end)
+
+  describe("UI polish (winbars, extmarks, spinner, focus_input)", function()
+    local function get_extmarks(buf, ns_name)
+      local ns = vim.api.nvim_create_namespace(ns_name)
+      return vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })
+    end
+
+    local function has_virt_line_text(marks, needle)
+      for _, mark in ipairs(marks) do
+        local details = mark[4] or {}
+        if type(details.virt_lines) == "table" then
+          for _, vline in ipairs(details.virt_lines) do
+            local combined = {}
+            for _, chunk in ipairs(vline) do
+              combined[#combined + 1] = chunk[1] or ""
+            end
+            if table.concat(combined):find(needle, 1, true) then
+              return true
+            end
+          end
+        end
+      end
+      return false
+    end
+
+    local function has_virt_text(marks, needle, expected_hl)
+      for _, mark in ipairs(marks) do
+        local details = mark[4] or {}
+        if type(details.virt_text) == "table" then
+          for _, chunk in ipairs(details.virt_text) do
+            if type(chunk[1]) == "string" and chunk[1]:find(needle, 1, true) then
+              if not expected_hl or chunk[2] == expected_hl then
+                return true
+              end
+            end
+          end
+        end
+      end
+      return false
+    end
+
+    local function has_line_hl(marks, hl_group)
+      for _, mark in ipairs(marks) do
+        local details = mark[4] or {}
+        if details.line_hl_group == hl_group then
+          return true
+        end
+      end
+      return false
+    end
+
+    it("renders dynamic winbars on chat_win and input_win with mode pill updates and safe % escaping", function()
+      local opened = ui.open()
+      local provider = config.get_provider()
+
+      local chat_wb = vim.wo[opened.chat_win].winbar
+      local input_wb = vim.wo[opened.input_win].winbar
+
+      assert_match(chat_wb, vim.pesc(provider.model))
+      assert_match(chat_wb, "%[ASK%]")
+      assert_match(input_wb, "Prompt")
+      assert_match(input_wb, "<CR> send")
+      assert_match(input_wb, "q close")
+
+      -- Toggling auto-approve updates the chat_win mode pill
+      assert_eq(ui.toggle_auto_approve(), true)
+      assert_match(vim.wo[opened.chat_win].winbar, "%[AUTO%]")
+      assert_eq(ui.toggle_auto_approve(), false)
+      assert_match(vim.wo[opened.chat_win].winbar, "%[ASK%]")
+
+      -- :LoomAuto also refreshes the winbar
+      vim.cmd("LoomAuto on")
+      assert_match(vim.wo[opened.chat_win].winbar, "%[AUTO%]")
+      vim.cmd("LoomAuto off")
+      assert_match(vim.wo[opened.chat_win].winbar, "%[ASK%]")
+
+      -- Safe % escaping for model names containing '%'
+      local ok_set = config.set_model("model%100%test", "chat")
+      assert_eq(ok_set, true)
+      ui.refresh_ui()
+      local escaped_wb = vim.wo[opened.chat_win].winbar
+      assert_truthy(escaped_wb:find("model%%100%%test", 1, true) ~= nil)
+    end)
+
+    it("renders empty-state welcome extmark on open/reset and clears it once a message is sent", function()
+      http._transport = {
+        stream_request = function(opts)
+          opts.on_sse({ data = '{"choices":[{"delta":{"content":"Hello!"},"finish_reason":"stop"}]}' })
+          opts.on_sse({ data = "[DONE]" })
+          opts.on_done({ status = 200 })
+          return { cancel = function() end, is_cancelled = function() return false end }
+        end,
+      }
+
+      local opened = ui.open()
+      local marks_initial = get_extmarks(opened.chat_buf, "loom_chat_ui")
+      assert_eq(has_virt_line_text(marks_initial, "Loom"), true)
+      assert_eq(has_virt_line_text(marks_initial, "Shortcuts"), true)
+
+      -- Sending a message clears the welcome extmark
+      assert_eq(ui.send("Hi there"), true)
+      assert_eq(wait_until(function()
+        return loop.status() == "idle"
+      end, 2000, 10), true)
+
+      local marks_after_send = get_extmarks(opened.chat_buf, "loom_chat_ui")
+      assert_eq(has_virt_line_text(marks_after_send, "Shortcuts"), false)
+
+      -- Reset restores the welcome extmark
+      ui.reset()
+      local marks_after_reset = get_extmarks(opened.chat_buf, "loom_chat_ui")
+      assert_eq(has_virt_line_text(marks_after_reset, "Loom"), true)
+      assert_eq(has_virt_line_text(marks_after_reset, "Shortcuts"), true)
+    end)
+
+    it("renders input placeholder extmark when empty, hides on typing, and restores after submit", function()
+      http._transport = {
+        stream_request = function(opts)
+          opts.on_sse({ data = '{"choices":[{"delta":{"content":"Done."},"finish_reason":"stop"}]}' })
+          opts.on_sse({ data = "[DONE]" })
+          opts.on_done({ status = 200 })
+          return { cancel = function() end, is_cancelled = function() return false end }
+        end,
+      }
+
+      local opened = ui.open()
+      local marks_empty = get_extmarks(opened.input_buf, "loom_chat_input")
+      assert_eq(has_virt_text(marks_empty, "Ask Loom", "LoomChatPlaceholder"), true)
+
+      -- Typing text hides the placeholder extmark
+      vim.api.nvim_buf_set_lines(opened.input_buf, 0, -1, false, { "Explain this" })
+      vim.api.nvim_exec_autocmds("TextChanged", { buffer = opened.input_buf })
+      local marks_typed = get_extmarks(opened.input_buf, "loom_chat_input")
+      assert_eq(#marks_typed, 0)
+
+      -- Submitting from input_buf clears input and restores placeholder
+      assert_eq(ui.send(), true)
+      assert_eq(wait_until(function()
+        return loop.status() == "idle"
+      end, 2000, 10), true)
+
+      assert_eq(vim.api.nvim_buf_get_lines(opened.input_buf, 0, -1, false), { "" })
+      local marks_restored = get_extmarks(opened.input_buf, "loom_chat_input")
+      assert_eq(has_virt_text(marks_restored, "Ask Loom", "LoomChatPlaceholder"), true)
+    end)
+
+    it("applies panel polish window options and role/tool/divider extmark highlights", function()
+      -- Highlight groups registered
+      assert_truthy(next(vim.api.nvim_get_hl(0, { name = "LoomChatNormal" })) ~= nil)
+      assert_truthy(next(vim.api.nvim_get_hl(0, { name = "LoomChatWinbar" })) ~= nil)
+      assert_truthy(next(vim.api.nvim_get_hl(0, { name = "LoomChatUser" })) ~= nil)
+      assert_truthy(next(vim.api.nvim_get_hl(0, { name = "LoomChatAssistant" })) ~= nil)
+      assert_truthy(next(vim.api.nvim_get_hl(0, { name = "LoomChatToolOk" })) ~= nil)
+      assert_truthy(next(vim.api.nvim_get_hl(0, { name = "LoomChatDivider" })) ~= nil)
+
+      local opened = ui.open()
+      for _, win in ipairs({ opened.chat_win, opened.input_win }) do
+        assert_eq(vim.wo[win].fillchars, "eob: ")
+        assert_eq(vim.wo[win].statuscolumn, " ")
+        assert_match(vim.wo[win].winhighlight, "Normal:LoomChatNormal")
+      end
+
+      local turn = 0
+      http._transport = {
+        stream_request = function(opts)
+          turn = turn + 1
+          if turn == 1 then
+            opts.on_sse({
+              data = vim.json.encode({
+                choices = {
+                  {
+                    delta = {
+                      tool_calls = {
+                        {
+                          index = 0,
+                          id = "polish_tc_1",
+                          ["function"] = { name = "get_diagnostics", arguments = "{}" },
+                        },
+                      },
+                    },
+                    finish_reason = "tool_calls",
+                  },
+                },
+              }),
+            })
+          else
+            opts.on_sse({ data = '{"choices":[{"delta":{"content":"Styled reply."},"finish_reason":"stop"}]}' })
+          end
+          opts.on_sse({ data = "[DONE]" })
+          opts.on_done({ status = 200 })
+          return { cancel = function() end, is_cancelled = function() return false end }
+        end,
+      }
+
+      assert_eq(ui.send("First turn"), true)
+      assert_eq(wait_until(function()
+        return loop.status() == "idle" and turn == 2
+      end, 2000, 10), true)
+
+      -- Second turn adds a horizontal divider above the new user header
+      assert_eq(ui.send("Second turn"), true)
+      assert_eq(wait_until(function()
+        return loop.status() == "idle" and turn == 3
+      end, 2000, 10), true)
+
+      local marks = get_extmarks(opened.chat_buf, "loom_chat_ui")
+      assert_eq(has_line_hl(marks, "LoomChatUser"), true)
+      assert_eq(has_line_hl(marks, "LoomChatAssistant"), true)
+      assert_eq(has_line_hl(marks, "LoomChatTool"), true)
+      assert_eq(has_virt_text(marks, "✓", "LoomChatToolOk"), true)
+      assert_eq(has_virt_line_text(marks, "────"), true)
+    end)
+
+    it("cleans up thinking spinner timer on completion, stop(), reset(), and close()", function()
+      local active_opts = nil
+      http._transport = {
+        stream_request = function(opts)
+          active_opts = opts
+          return {
+            cancel = function() end,
+            is_cancelled = function()
+              return false
+            end,
+          }
+        end,
+      }
+
+      -- 1. Completion (on_done)
+      assert_eq(ui.send("Check completion"), true)
+      assert_eq(ui.get_state().spinner_active, true)
+      local st = ui.get_state()
+      assert_eq(has_virt_line_text(get_extmarks(st.chat_buf, "loom_chat_ui"), "Loom is thinking..."), true)
+
+      active_opts.on_sse({ data = '{"choices":[{"delta":{"content":"Done"},"finish_reason":"stop"}]}' })
+      active_opts.on_sse({ data = "[DONE]" })
+      active_opts.on_done({ status = 200 })
+      assert_eq(wait_until(function()
+        return loop.status() == "idle"
+      end, 2000, 10), true)
+      assert_eq(ui.get_state().spinner_active, false)
+      assert_eq(has_virt_line_text(get_extmarks(st.chat_buf, "loom_chat_ui"), "Loom is thinking..."), false)
+
+      -- 2. stop()
+      assert_eq(ui.send("Check stop"), true)
+      assert_eq(ui.get_state().spinner_active, true)
+      ui.stop()
+      assert_eq(ui.get_state().spinner_active, false)
+
+      -- 3. reset()
+      assert_eq(ui.send("Check reset"), true)
+      assert_eq(ui.get_state().spinner_active, true)
+      ui.reset()
+      assert_eq(ui.get_state().spinner_active, false)
+
+      -- 4. close()
+      assert_eq(ui.send("Check close"), true)
+      assert_eq(ui.get_state().spinner_active, true)
+      ui.close()
+      assert_eq(ui.get_state().spinner_active, false)
+      ui.stop()
+    end)
+
+    it("focuses input_win cleanly without E21 when pressing i in chat_buf or calling focus_input", function()
+      local opened = ui.open()
+
+      -- Switch focus to the read-only chat_win
+      vim.api.nvim_set_current_win(opened.chat_win)
+      assert_eq(vim.api.nvim_get_current_win(), opened.chat_win)
+      assert_eq(vim.bo[opened.chat_buf].modifiable, false)
+
+      -- Verify keymaps on chat_buf (insert-entry keys jump to input; A still toggles auto-approve)
+      for _, key in ipairs({ "i", "a", "I", "o", "O", "<CR>", "A" }) do
+        local map = vim.fn.maparg(key, "n", false, true)
+        assert_truthy(type(map) == "table" and map.lhs ~= nil and map.buffer == 1)
+      end
+
+      -- Pressing 'i' in chat_win switches to input_win without E21
+      vim.v.errmsg = ""
+      local keys = vim.api.nvim_replace_termcodes("i", true, false, true)
+      vim.api.nvim_feedkeys(keys, "x", false)
+
+      assert_eq(vim.v.errmsg, "")
+      assert_eq(vim.api.nvim_get_current_win(), opened.input_win)
+      pcall(vim.cmd, "stopinsert")
+
+      -- Direct focus_input(false) from chat_win switches to input_win without insert mode
+      vim.api.nvim_set_current_win(opened.chat_win)
+      assert_eq(ui.focus_input(false), true)
+      assert_eq(vim.api.nvim_get_current_win(), opened.input_win)
+
+      -- focus_input(false) when closed opens the sidebar and focuses input_win
+      ui.close()
+      assert_eq(ui.is_open(), false)
+      assert_eq(ui.focus_input(false), true)
+      assert_eq(ui.is_open(), true)
+      assert_eq(vim.api.nvim_get_current_win(), ui.get_state().input_win)
+    end)
+  end)
 end)

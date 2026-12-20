@@ -333,6 +333,7 @@ Agent Chat Sidebar~
     `q`               n      loom://chat    Close sidebar
     `R`               n      loom://chat    Reset session and transcript
     `A`               n      loom://chat    Toggle auto-approve mode
+    `i`/`a`/`I`/`o`/`O`/`<CR>` n loom://chat Jump to input in Insert mode
     `<C-c>`           n      loom://chat    Stop generation
 
 ==============================================================================
@@ -377,21 +378,31 @@ The multi-file agent exposes six workspace-scoped Neovim tools:
 All highlight groups are registered with `default = true` and refreshed on the
 `ColorScheme` event:
 
-    Group               Default Link   Usage
+    Group                 Default Link     Usage
     --------------------------------------------------------------------------
-    `LoomGhost`         Comment        Inline ghost-text completion preview
-    `LoomDiffAdd`       DiffAdd        Added/modified lines in diff review
-    `LoomDiffDelete`    DiffDelete     Deleted original lines (virtual lines)
-    `LoomStatus`        StatusLine     Inline streaming/review status text
-    `LoomPromptBorder`  FloatBorder    Floating prompt and picker border
-    `LoomPromptTitle`   Title          Floating prompt and picker title
-    `LoomActiveModel`   DiagnosticOk   Active model line in `:LoomModels`
-    `LoomActiveBadge`   DiagnosticOk   Active model badge in `:LoomModels`
-    `LoomPickerFilter`  Search         Matched filter text in `:LoomModels`
-    `LoomSelection`     Visual         Selected lines while edit prompt open
-    `LoomReviewAccept`  DiagnosticOk   `Yes` pill in floating review bar
-    `LoomReviewReject`  DiagnosticError `No` pill in floating review bar
-    `LoomReviewRefine`  DiagnosticInfo `Refine` pill in floating review bar
+    `LoomGhost`           Comment          Inline ghost-text preview
+    `LoomDiffAdd`         DiffAdd          Added/modified lines in diff review
+    `LoomDiffDelete`      DiffDelete       Deleted original lines (virt_lines)
+    `LoomStatus`          StatusLine       Inline streaming/review status text
+    `LoomPromptBorder`    FloatBorder      Floating prompt and picker border
+    `LoomPromptTitle`     Title            Floating prompt and picker title
+    `LoomActiveModel`     DiagnosticOk     Active model line in `:LoomModels`
+    `LoomActiveBadge`     DiagnosticOk     Active badge in `:LoomModels`
+    `LoomPickerFilter`    Search           Matched filter in `:LoomModels`
+    `LoomSelection`       Visual           Selected lines while prompt open
+    `LoomReviewAccept`    DiagnosticOk     `Yes` pill in floating review bar
+    `LoomReviewReject`    DiagnosticError  `No` pill in floating review bar
+    `LoomReviewRefine`    DiagnosticInfo   `Refine` pill in review bar
+    `LoomChatNormal`      NormalFloat      Agent chat & input pane background
+    `LoomChatWinbar`      Title            Chat header & prompt winbar title
+    `LoomChatUser`        Function         User header (`## You`) & key hints
+    `LoomChatAssistant`   DiagnosticOk     Assistant header & thinking status
+    `LoomChatTool`        Comment          Tool call log lines (`> Tool: ...`)
+    `LoomChatToolOk`      DiagnosticOk     Tool success icon (`✓`)
+    `LoomChatToolErr`     DiagnosticError  Tool failure icon (`✗`) & errors
+    `LoomChatDivider`     FloatBorder      Turn and welcome-card dividers
+    `LoomChatPlaceholder` Comment          Empty chat input placeholder text
+    `LoomChatAutoBadge`   DiagnosticWarn   `[AUTO]` badge & active tool status
 
 ==============================================================================
 8. STATUSLINE INTEGRATION                                    *loom-statusline*
