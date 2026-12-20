@@ -210,7 +210,11 @@ describe("loom.agent.ui", function()
     local ok, err = pcall(function()
       -- UI toggle appends transcript notes and updates loom.status()
       ui.open()
-      assert_eq(config.is_auto_approve(), false)
+      assert_eq(config.is_auto_approve(), true)
+      assert_match(loom.status(), "auto:on")
+      assert_eq(ui.toggle_auto_approve(), false)
+      assert_match(read_transcript(), "_Auto mode: OFF_")
+      assert_eq(loom.status():find("auto:on", 1, true), nil)
       assert_eq(ui.toggle_auto_approve(), true)
       assert_match(read_transcript(), "_Auto mode: ON %(commands & edits auto%-approved%)_")
       assert_match(loom.status(), "auto:on")
@@ -580,22 +584,22 @@ describe("loom.agent.ui", function()
       local input_wb = vim.wo[opened.input_win].winbar
 
       assert_match(chat_wb, vim.pesc(provider.model))
-      assert_match(chat_wb, "%[ASK%]")
+      assert_match(chat_wb, "%[AUTO%]")
       assert_match(input_wb, "Prompt")
       assert_match(input_wb, "<CR> send")
       assert_match(input_wb, "q close")
 
       -- Toggling auto-approve updates the chat_win mode pill
-      assert_eq(ui.toggle_auto_approve(), true)
-      assert_match(vim.wo[opened.chat_win].winbar, "%[AUTO%]")
       assert_eq(ui.toggle_auto_approve(), false)
       assert_match(vim.wo[opened.chat_win].winbar, "%[ASK%]")
+      assert_eq(ui.toggle_auto_approve(), true)
+      assert_match(vim.wo[opened.chat_win].winbar, "%[AUTO%]")
 
       -- :LoomAuto also refreshes the winbar
-      vim.cmd("LoomAuto on")
-      assert_match(vim.wo[opened.chat_win].winbar, "%[AUTO%]")
       vim.cmd("LoomAuto off")
       assert_match(vim.wo[opened.chat_win].winbar, "%[ASK%]")
+      vim.cmd("LoomAuto on")
+      assert_match(vim.wo[opened.chat_win].winbar, "%[AUTO%]")
 
       -- Safe % escaping for model names containing '%'
       local ok_set = config.set_model("model%100%test", "chat")

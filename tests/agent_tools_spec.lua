@@ -199,7 +199,7 @@ describe("loom.agent.tools", function()
           end_line = 2,
           new_content = "local b = 20\nlocal c = 30",
         },
-      }, { cwd = tmp_dir })
+      }, { cwd = tmp_dir, auto_approve = false })
 
       assert_eq(is_err, false)
       assert_match(out, "Staged live edit on edit_me%.lua")
@@ -233,7 +233,7 @@ describe("loom.agent.tools", function()
           end_line = 2,
           new_content = "local b = 99",
         },
-      }, { cwd = tmp_dir })
+      }, { cwd = tmp_dir, auto_approve = false })
       assert_eq(err2, false)
       assert_eq(diff.accept(buf), true)
       assert_eq(diff.has_session(buf), false)

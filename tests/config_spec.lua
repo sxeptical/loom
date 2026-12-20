@@ -82,8 +82,8 @@ describe("loom.config", function()
         refine = "gf",
       })
       assert_eq(cfg.agent.width, 50)
-      assert_eq(cfg.agent.auto_approve, false)
-      assert_eq(config.is_auto_approve(), false)
+      assert_eq(cfg.agent.auto_approve, true)
+      assert_eq(config.is_auto_approve(), true)
       assert_eq(cfg.agent.keymaps.toggle, "<leader>ac")
     end)
   end)
@@ -360,49 +360,49 @@ describe("loom.config", function()
       end
 
       local ok, err = pcall(function()
-        -- Default is false; status omits auto:on
-        assert_eq(config.is_auto_approve(), false)
-        assert_eq(loom.status():find("auto:on", 1, true), nil)
-
-        -- :LoomAuto (toggle) turns it on
-        vim.cmd("LoomAuto")
+        -- Default is true; status includes auto:on
         assert_eq(config.is_auto_approve(), true)
         assert_match(loom.status(), "auto:on")
-        assert_match(notices[#notices].msg, "auto mode ON")
 
-        -- Defaults table must remain untouched
-        assert_eq(config.defaults.agent.auto_approve, false)
-
-        -- :LoomAuto status reports ON without changing state
-        vim.cmd("LoomAuto status")
-        assert_eq(config.is_auto_approve(), true)
-        assert_match(notices[#notices].msg, "auto mode is ON")
-
-        -- :LoomAuto off turns it off and omits auto:on from status
-        vim.cmd("LoomAuto off")
+        -- :LoomAuto (toggle) turns it off and omits auto:on
+        vim.cmd("LoomAuto")
         assert_eq(config.is_auto_approve(), false)
         assert_eq(loom.status():find("auto:on", 1, true), nil)
         assert_match(notices[#notices].msg, "auto mode OFF")
 
-        -- :LoomAuto status reports OFF
+        -- Defaults table must remain untouched
+        assert_eq(config.defaults.agent.auto_approve, true)
+
+        -- :LoomAuto status reports OFF without changing state
         vim.cmd("LoomAuto status")
         assert_eq(config.is_auto_approve(), false)
         assert_match(notices[#notices].msg, "auto mode is OFF")
 
-        -- :LoomAuto on turns it on explicitly
+        -- :LoomAuto on turns it on explicitly and includes auto:on in status
         vim.cmd("LoomAuto on")
         assert_eq(config.is_auto_approve(), true)
         assert_match(loom.status(), "auto:on")
+        assert_match(notices[#notices].msg, "auto mode ON")
 
-        -- show_status() includes auto_approve: on/off
-        local summary_on = loom.show_status()
-        assert_match(summary_on, "auto_approve:%s+on")
+        -- :LoomAuto status reports ON
+        vim.cmd("LoomAuto status")
+        assert_eq(config.is_auto_approve(), true)
+        assert_match(notices[#notices].msg, "auto mode is ON")
 
-        -- :LoomAuto (toggle) turns it back off
-        vim.cmd("LoomAuto")
+        -- :LoomAuto off turns it off explicitly
+        vim.cmd("LoomAuto off")
         assert_eq(config.is_auto_approve(), false)
+        assert_eq(loom.status():find("auto:on", 1, true), nil)
+
+        -- show_status() includes auto_approve: off/on
         local summary_off = loom.show_status()
         assert_match(summary_off, "auto_approve:%s+off")
+
+        -- :LoomAuto (toggle) turns it back on
+        vim.cmd("LoomAuto")
+        assert_eq(config.is_auto_approve(), true)
+        local summary_on = loom.show_status()
+        assert_match(summary_on, "auto_approve:%s+on")
 
         -- Invalid arg warns without crashing
         vim.cmd("LoomAuto bogus")

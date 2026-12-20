@@ -56,7 +56,7 @@ M.defaults = {
   },
   agent = {
     width = 50,
-    auto_approve = false,
+    auto_approve = true,
     keymaps = {
       toggle = "<leader>ac",
     },

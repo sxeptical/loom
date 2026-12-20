@@ -264,7 +264,7 @@ require("loom").setup({
   },
   agent = {
     width = 50,
-    auto_approve = false,
+    auto_approve = true,      -- enabled by default; set false to require confirmation
     keymaps = {
       toggle = "<leader>ac",
     },
@@ -295,7 +295,7 @@ require("loom").setup({
 | `:LoomChat` | `[range] [prompt]` | Toggle the agent chat sidebar, send `[prompt]` directly, or attach a visual range (code + diagnostics) to the next prompt. |
 | `:LoomChatReset` | — | Reset the agent chat session and clear the transcript. |
 | `:LoomChatStop` | — | Stop the active agent generation. |
-| `:LoomAuto` | `[on\|off\|toggle\|status]` | Toggle or inspect agent auto-approve mode (defaults to `toggle`). When enabled, `run_command` skips confirmation and `edit_buffer` applies edits live (undoable via `u`). |
+| `:LoomAuto` | `[on\|off\|toggle\|status]` | Toggle or inspect agent auto-approve mode (defaults to `toggle`; enabled by default via `agent.auto_approve = true`). When enabled, `run_command` skips confirmation and `edit_buffer` applies edits live (undoable via `u`). Disable via `:LoomAuto off`, `A` in chat, or `agent = { auto_approve = false }`. |
 
 ---
 
@@ -376,8 +376,8 @@ All file and command tools enforce workspace containment relative to the active 
 | `list_files` | `dir` (default `.`), `max_depth` (default `10`) | Lists workspace files recursively, skipping `.git`, `node_modules`, and `.DS_Store` (capped at 200 entries by default). |
 | `grep` | `pattern` (required), `path` (default `.`) | Searches workspace files via `rg` (with pure-Lua fallback) and returns `relpath:lnum:line` matches (capped at 100 matches). |
 | `get_diagnostics` | `path` (optional) | Reads live Neovim diagnostics for a specific file buffer or across all loaded normal buffers. |
-| `edit_buffer` | `path`, `start_line`, `end_line`, `new_content` | Stages a live inline diff on a file buffer in Neovim for review (`ga` accept / `gr` reject), or applies it live immediately when Auto Mode (`:LoomAuto` / `agent.auto_approve`) is enabled (still undoable via `u`). Set `end_line = start_line - 1` for pure insertion or `new_content = ""` for deletion. |
-| `run_command` | `command` (required), `cwd` (optional) | Runs a shell command via `sh -c` after explicit user confirmation (`vim.fn.confirm`), or immediately without prompting when Auto Mode (`:LoomAuto` / `agent.auto_approve`) is enabled, with a 30s timeout and 8 KiB output cap. |
+| `edit_buffer` | `path`, `start_line`, `end_line`, `new_content` | Applies edits live immediately when Auto Mode (`:LoomAuto` / `agent.auto_approve`, **on by default**) is enabled (still undoable via `u`), or stages a live inline diff on a file buffer in Neovim for review (`ga` accept / `gr` reject) when disabled via `agent = { auto_approve = false }`, `:LoomAuto off`, or `A` in chat. Set `end_line = start_line - 1` for pure insertion or `new_content = ""` for deletion. |
+| `run_command` | `command` (required), `cwd` (optional) | Runs a shell command via `sh -c` immediately without prompting when Auto Mode (`:LoomAuto` / `agent.auto_approve`, **on by default**) is enabled, or after explicit user confirmation (`vim.fn.confirm`) when disabled via `agent = { auto_approve = false }`, `:LoomAuto off`, or `A` in chat, with a 30s timeout and 8 KiB output cap. |
 
 ---
 

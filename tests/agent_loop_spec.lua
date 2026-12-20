@@ -121,7 +121,7 @@ describe("loom.agent.loop", function()
       return { kill = function() end }
     end
 
-    local session = loop.create_session({ cwd = tmp_dir })
+    local session = loop.create_session({ cwd = tmp_dir, auto_approve = false })
     local tokens = {}
     local tool_starts = {}
     local tool_ends = {}
@@ -587,7 +587,7 @@ describe("loom.agent.loop", function()
       end
 
       -- Notice: opts.cwd is NOT passed!
-      local session = loop.create_session()
+      local session = loop.create_session({ auto_approve = false })
       local tool_ends = {}
       local done_res = nil
       local err_res = nil
