@@ -1,4 +1,5 @@
 local config = require("loom.config")
+local context = require("loom.context")
 local loop = require("loom.agent.loop")
 
 local M = {}
@@ -16,6 +17,7 @@ local state = {
   input_buf = nil,
   input_win = nil,
   origin_win = nil,
+  pending_selection = nil,
   resetting = false,
   on_cancel_hook = nil,
 }
@@ -57,6 +59,53 @@ end
 
 local function is_valid_buf(buf)
   return type(buf) == "number" and vim.api.nvim_buf_is_valid(buf)
+end
+
+local function normalize_bufnr(bufnr)
+  if not bufnr or bufnr == 0 then
+    return vim.api.nvim_get_current_buf()
+  end
+  return bufnr
+end
+
+local function is_visual_mode()
+  local ok, info = pcall(vim.api.nvim_get_mode)
+  if not ok or type(info) ~= "table" or type(info.mode) ~= "string" then
+    return false
+  end
+  local m = info.mode:sub(1, 1)
+  return m == "v" or m == "V" or m == "\22"
+end
+
+local function exit_visual_mode()
+  local esc = vim.api.nvim_replace_termcodes("<Esc>", true, false, true)
+  pcall(vim.api.nvim_feedkeys, esc, "nx", false)
+end
+
+local function format_selection_label(ctx)
+  local path = (type(ctx.filepath) == "string" and ctx.filepath ~= "")
+      and vim.fn.fnamemodify(ctx.filepath, ":.")
+    or "[No Name]"
+  return string.format("_Attached selection: %s L%d-L%d_", path, ctx.start_line, ctx.end_line)
+end
+
+local function format_selection_context(ctx)
+  local filepath = (type(ctx.filepath) == "string" and ctx.filepath ~= "") and ctx.filepath or "unnamed"
+  local filetype = (type(ctx.filetype) == "string" and ctx.filetype ~= "") and ctx.filetype or ""
+  local parts = {}
+  if filetype ~= "" then
+    parts[#parts + 1] = string.format("File: %s (%s) L%d-L%d", filepath, filetype, ctx.start_line, ctx.end_line)
+  else
+    parts[#parts + 1] = string.format("File: %s L%d-L%d", filepath, ctx.start_line, ctx.end_line)
+  end
+  parts[#parts + 1] = string.format("```%s\n%s\n```", filetype, tostring(ctx.selected or ""))
+  if type(ctx.diagnostics) == "table" and #ctx.diagnostics > 0 then
+    local formatted_diags = context.format_diagnostics(ctx.diagnostics)
+    if formatted_diags ~= "" then
+      parts[#parts + 1] = "LSP Diagnostics:\n" .. formatted_diags
+    end
+  end
+  return table.concat(parts, "\n\n")
 end
 
 local function stop_insert_if_needed()
@@ -475,6 +524,70 @@ function M.toggle()
   end
 end
 
+--- Capture a line range or active visual selection, open the agent sidebar,
+--- attach the selection context for the next prompt, and optionally send `opts.prompt`.
+---@param opts table|nil { bufnr?, start_line?, end_line?, prompt? }
+---@return table|nil sidebar_info
+function M.open_with_selection(opts)
+  opts = opts or {}
+  local bufnr = normalize_bufnr(opts.bufnr)
+  if not is_valid_buf(bufnr) then
+    return nil
+  end
+
+  local start_line = opts.start_line
+  local end_line = opts.end_line
+  local in_visual = is_visual_mode()
+
+  if start_line == nil and bufnr == vim.api.nvim_get_current_buf() and in_visual then
+    local l1 = vim.fn.line("v")
+    local l2 = vim.fn.line(".")
+    start_line = math.min(l1, l2)
+    end_line = math.max(l1, l2)
+  end
+
+  if in_visual then
+    exit_visual_mode()
+  end
+
+  if start_line == nil then
+    local cur_line = 1
+    if bufnr == vim.api.nvim_get_current_buf() then
+      cur_line = vim.api.nvim_win_get_cursor(0)[1]
+    else
+      local win = vim.fn.bufwinid(bufnr)
+      if is_valid_win(win) then
+        cur_line = vim.api.nvim_win_get_cursor(win)[1]
+      end
+    end
+    start_line = cur_line
+    end_line = cur_line
+  elseif end_line == nil then
+    end_line = start_line
+  end
+
+  local cur_win = vim.api.nvim_get_current_win()
+  if is_valid_win(cur_win) and cur_win ~= state.chat_win and cur_win ~= state.input_win then
+    state.origin_win = cur_win
+  end
+
+  local ctx = context.get_range_context(bufnr, start_line, end_line)
+  local info = M.open()
+  state.pending_selection = ctx
+
+  append_chat_block({ format_selection_label(ctx) }, true)
+
+  local prompt = type(opts.prompt) == "string" and vim.trim(opts.prompt) or ""
+  if prompt ~= "" then
+    M.send(prompt)
+  end
+
+  if type(info) == "table" then
+    info.selection = ctx
+  end
+  return info
+end
+
 --- Send a prompt (or the trimmed contents of `input_buf`) through `loop.default()`.
 --- Opens the sidebar if closed, streams assistant output and tool logs into `chat_buf`.
 ---@param prompt string|nil
@@ -517,6 +630,10 @@ function M.send(prompt)
     end
   end
 
+  local pending = state.pending_selection
+  state.pending_selection = nil
+  local payload = pending and (format_selection_context(pending) .. "\n\n" .. text) or text
+
   -- Append user turn to transcript
   local user_lines = { "## You" }
   local normalized_prompt = text:gsub("\r\n", "\n"):gsub("\r", "\n")
@@ -541,7 +658,7 @@ function M.send(prompt)
     end
   end
 
-  local ok = session.send(text, {
+  local ok = session.send(payload, {
     on_token = function(delta)
       run_on_main(function()
         if type(delta) ~= "string" or delta == "" then
@@ -662,6 +779,7 @@ end
 
 --- Reset the agent loop session and clear the transcript buffer.
 function M.reset()
+  state.pending_selection = nil
   state.resetting = true
   local ok, err = pcall(loop.reset)
   state.resetting = false
@@ -687,6 +805,7 @@ function M.get_state()
     chat_win = is_valid_win(state.chat_win) and state.chat_win or nil,
     input_buf = is_valid_buf(state.input_buf) and state.input_buf or nil,
     input_win = is_valid_win(state.input_win) and state.input_win or nil,
+    pending_selection = state.pending_selection,
     status = loop.status(),
   }
 end
@@ -698,7 +817,7 @@ local function clear_keymaps()
   state.mapped_keys = {}
 end
 
---- Register the normal-mode keymap for toggling the agent chat sidebar.
+--- Register normal-mode and visual-mode keymaps for the agent chat sidebar.
 ---@param opts table|nil Optional overrides on top of `config.get().agent`
 function M.setup(opts)
   clear_keymaps()
@@ -719,6 +838,22 @@ function M.setup(opts)
       desc = "Loom: toggle agent chat sidebar",
     })
     state.mapped_keys[#state.mapped_keys + 1] = { mode = "n", lhs = lhs }
+
+    vim.keymap.set("x", lhs, function()
+      local bufnr = vim.api.nvim_get_current_buf()
+      local l1 = vim.fn.line("v")
+      local l2 = vim.fn.line(".")
+      exit_visual_mode()
+      M.open_with_selection({
+        bufnr = bufnr,
+        start_line = math.min(l1, l2),
+        end_line = math.max(l1, l2),
+      })
+    end, {
+      silent = true,
+      desc = "Loom: open agent chat with visual selection",
+    })
+    state.mapped_keys[#state.mapped_keys + 1] = { mode = "x", lhs = lhs }
   end
 end
 

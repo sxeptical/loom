@@ -355,4 +355,170 @@ describe("loom.agent.ui", function()
     end
     assert_truthy(ok, tostring(err))
   end)
+
+  describe("visual selection context and :[range]LoomChat", function()
+    local created_bufs = {}
+    local diag_ns = vim.api.nvim_create_namespace("loom_agent_ui_spec_diags")
+
+    local function make_buf(lines, opts)
+      opts = opts or {}
+      local buf = vim.api.nvim_create_buf(true, false)
+      table.insert(created_bufs, buf)
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+      if opts.filetype then
+        vim.bo[buf].filetype = opts.filetype
+      end
+      if opts.name then
+        vim.api.nvim_buf_set_name(buf, opts.name)
+      end
+      return buf
+    end
+
+    after_each(function()
+      for _, buf in ipairs(created_bufs) do
+        if vim.api.nvim_buf_is_valid(buf) then
+          vim.diagnostic.reset(diag_ns, buf)
+          pcall(vim.api.nvim_buf_delete, buf, { force = true })
+        end
+      end
+      created_bufs = {}
+    end)
+
+    it("attaches selection context (file, range, code, diagnostics) via open_with_selection, sends once, and clears pending selection", function()
+      local buf = make_buf({
+        "local M = {}",
+        "function M.div(a, b)",
+        "  return a / b",
+        "end",
+        "return M",
+      }, { filetype = "lua", name = "/tmp/loom_visual_chat_ctx.lua" })
+      vim.api.nvim_set_current_buf(buf)
+
+      vim.diagnostic.set(diag_ns, buf, {
+        {
+          lnum = 2,
+          col = 11,
+          severity = vim.diagnostic.severity.WARN,
+          source = "test_lsp",
+          message = "possible divide by zero",
+        },
+      })
+
+      -- Register visual-mode keymap check
+      local xmap = vim.fn.maparg(config.get().agent.keymaps.toggle, "x", false, true)
+      assert_truthy(type(xmap) == "table" and xmap.lhs ~= nil)
+
+      -- Capture outgoing provider messages
+      local captured_messages = {}
+      http._transport = {
+        stream_request = function(opts)
+          table.insert(captured_messages, vim.deepcopy(opts.body.messages))
+          opts.on_sse({ data = '{"choices":[{"delta":{"content":"Looks good."},"finish_reason":"stop"}]}' })
+          opts.on_sse({ data = "[DONE]" })
+          opts.on_done({ status = 200 })
+          return { cancel = function() end, is_cancelled = function() return false end }
+        end,
+      }
+
+      -- Open sidebar with selection via :2,4LoomChat (no prompt)
+      vim.cmd("2,4LoomChat")
+      assert_eq(ui.is_open(), true)
+
+      local st = ui.get_state()
+      assert_truthy(st.pending_selection)
+      assert_eq(st.pending_selection.start_line, 2)
+      assert_eq(st.pending_selection.end_line, 4)
+      assert_match(read_transcript(), "_Attached selection: .*loom_visual_chat_ctx%.lua L2%-L4_")
+
+      -- Next prompt includes selection context + diagnostics, and clears pending_selection
+      assert_eq(ui.send("Guard against zero"), true)
+      assert_nil(ui.get_state().pending_selection)
+
+      local settled1 = wait_until(function()
+        return loop.status() == "idle" and #captured_messages == 1
+      end, 2000, 10)
+      assert_eq(settled1, true)
+
+      local expected_path = vim.pesc(vim.api.nvim_buf_get_name(buf))
+      local first_user_msg = captured_messages[1][#captured_messages[1]]
+      assert_eq(first_user_msg.role, "user")
+      assert_match(first_user_msg.content, "File: " .. expected_path .. " %(lua%) L2%-L4")
+      assert_match(first_user_msg.content, "```lua\nfunction M%.div%(a, b%)\n  return a / b\nend\n```")
+      assert_match(first_user_msg.content, "LSP Diagnostics:")
+      assert_match(first_user_msg.content, "possible divide by zero")
+      assert_match(first_user_msg.content, "Guard against zero")
+
+      -- Follow-up prompt must NOT re-attach the cleared selection context
+      assert_eq(ui.send("Follow up question"), true)
+      local settled2 = wait_until(function()
+        return loop.status() == "idle" and #captured_messages == 2
+      end, 2000, 10)
+      assert_eq(settled2, true)
+
+      local second_user_msg = captured_messages[2][#captured_messages[2]]
+      assert_eq(second_user_msg.role, "user")
+      assert_eq(second_user_msg.content, "Follow up question")
+
+      -- ui.reset() also clears any unconsumed pending_selection
+      ui.open_with_selection({ bufnr = buf, start_line = 1, end_line = 2 })
+      assert_truthy(ui.get_state().pending_selection)
+      ui.reset()
+      assert_nil(ui.get_state().pending_selection)
+    end)
+
+    it("sends immediately with selected code on :[range]LoomChat <prompt> and preserves range-less :LoomChat", function()
+      local buf = make_buf({
+        "local x = 10",
+        "local y = x * 2",
+        "return y",
+      }, { filetype = "lua", name = "/tmp/loom_visual_chat_immediate.lua" })
+      vim.api.nvim_set_current_buf(buf)
+
+      local captured_messages = {}
+      http._transport = {
+        stream_request = function(opts)
+          table.insert(captured_messages, vim.deepcopy(opts.body.messages))
+          opts.on_sse({ data = '{"choices":[{"delta":{"content":"Explained."},"finish_reason":"stop"}]}' })
+          opts.on_sse({ data = "[DONE]" })
+          opts.on_done({ status = 200 })
+          return { cancel = function() end, is_cancelled = function() return false end }
+        end,
+      }
+
+      -- :2,3LoomChat <prompt> opens sidebar and sends immediately with selection context
+      vim.cmd("2,3LoomChat Explain these lines")
+      assert_eq(ui.is_open(), true)
+      assert_nil(ui.get_state().pending_selection)
+
+      local settled1 = wait_until(function()
+        return loop.status() == "idle" and #captured_messages == 1
+      end, 2000, 10)
+      assert_eq(settled1, true)
+
+      local expected_path = vim.pesc(vim.api.nvim_buf_get_name(buf))
+      local user_msg = captured_messages[1][#captured_messages[1]]
+      assert_eq(user_msg.role, "user")
+      assert_match(user_msg.content, "File: " .. expected_path .. " %(lua%) L2%-L3")
+      assert_match(user_msg.content, "local y = x %* 2\nreturn y")
+      assert_match(user_msg.content, "Explain these lines")
+
+      -- Range-less :LoomChat still toggles closed and open without attaching selection
+      vim.cmd("LoomChat")
+      assert_eq(ui.is_open(), false)
+      vim.cmd("LoomChat")
+      assert_eq(ui.is_open(), true)
+      assert_nil(ui.get_state().pending_selection)
+
+      -- Range-less :LoomChat <prompt> sends plain prompt without selection context
+      vim.cmd("LoomChat Plain question")
+      local settled2 = wait_until(function()
+        return loop.status() == "idle" and #captured_messages == 2
+      end, 2000, 10)
+      assert_eq(settled2, true)
+
+      local plain_msg = captured_messages[2][#captured_messages[2]]
+      assert_eq(plain_msg.role, "user")
+      assert_eq(plain_msg.content, "Plain question")
+    end)
+  end)
 end)

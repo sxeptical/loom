@@ -229,9 +229,10 @@ Local Ollama~
     Toggle inline ghost-text autocomplete on or off.
 
                                                                *:LoomComplete*
-:LoomComplete
-    Manually trigger an inline ghost-text completion at the current cursor
-    position.
+:[range]LoomComplete
+    Without a range, manually trigger an inline ghost-text completion at the
+    current cursor position. With a visual `[range]`, autocomplete the
+    selected code or comment in-place via live streaming inline edit.
 
                                                                    *:LoomEdit*
 :[range]LoomEdit [prompt]
@@ -251,9 +252,11 @@ Local Ollama~
     Open a follow-up prompt to refine the active inline edit.
 
                                                                    *:LoomChat*
-:LoomChat [prompt]
-    Toggle the interactive agent chat sidebar. When `[prompt]` is supplied,
-    opens the sidebar (if closed) and sends `[prompt]` immediately.
+:[range]LoomChat [prompt]
+    Without a range, toggle the interactive agent chat sidebar (or open it
+    and send `[prompt]` immediately). With a visual `[range]`, open the
+    sidebar with the highlighted range (file, lines, code, and diagnostics)
+    attached to the next prompt, sending immediately if `[prompt]` is given.
 
                                                               *:LoomChatReset*
 :LoomChatReset
@@ -319,6 +322,7 @@ Agent Chat Sidebar~
     Key               Mode   Scope          Action
     --------------------------------------------------------------------------
     `<leader>ac`      n      Global         Toggle agent chat sidebar
+    `<leader>ac`      x      Global         Open chat with visual selection
     `<CR>`            n, i   loom://input   Send prompt
     `<S-CR>` / `<C-j>` i     loom://input   Insert newline
     `<C-c>`           n, i   loom://input   Stop generation
@@ -381,6 +385,7 @@ All highlight groups are registered with `default = true` and refreshed on the
     `LoomActiveModel`   DiagnosticOk   Active model line in `:LoomModels`
     `LoomActiveBadge`   DiagnosticOk   Active model badge in `:LoomModels`
     `LoomPickerFilter`  Search         Matched filter text in `:LoomModels`
+    `LoomSelection`     Visual         Selected lines while edit prompt open
 
 ==============================================================================
 8. STATUSLINE INTEGRATION                                    *loom-statusline*

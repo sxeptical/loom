@@ -42,8 +42,8 @@ nvim -u scripts/minimal_init.lua README.md
    - Run `:LoomStatus` to verify the active provider, models, and API key status.
    - Run `:LoomModels` (or `:LoomModels completion` / `:LoomModels all`) to fetch live models from `https://opencode.ai/inference/go/v1/models` and switch on the fly in an interactive floating model picker (highlighting the active model with `LoomActiveModel`, with `j`/`k` navigation and `/` filtering). Selections are automatically persisted across Neovim restarts in `stdpath("data")/loom/state.json`.
    - Start typing in Insert mode to receive ghost-text suggestions (`<Tab>` to accept, `<M-Right>` next word, `<M-Down>` next line, `<C-e>` dismiss).
-   - Visually select lines and press `<leader>ae` (or run `:LoomEdit`) to stream an inline edit, then press `ga` to accept, `gr` to reject, or `gf` to refine.
-   - Press `<leader>ac` (or run `:LoomChat`) to open the multi-file agent sidebar.
+   - Visually select lines and press `<leader>ae` (or run `:LoomEdit`) to stream an inline edit (with `LoomSelection` keeping your range highlighted while prompting), then press `ga` to accept, `gr` to reject, or `gf` to refine; or run `:'<,'>LoomComplete` to autocomplete a selected stub/comment directly.
+   - Press `<leader>ac` in Normal mode (or `:LoomChat`) to open the multi-file agent sidebar, or press `<leader>ac` in Visual mode (`:'<,'>LoomChat [prompt]`) to attach the highlighted selection and its diagnostics to your chat prompt.
 
 ---
 
@@ -287,12 +287,12 @@ require("loom").setup({
 | `:LoomModels` | `[chat\|completion\|all]` | Fetch available models from the active provider, open the floating model picker (`j`/`k` navigation, `/` filtering), and persist selections across restarts to `stdpath("data")/loom/state.json` (defaults to `chat`). |
 | `:LoomStatus` | — | Display active provider, adapter, models, base URL, API key status & source, and subsystem states. |
 | `:LoomToggleGhost` | — | Toggle inline ghost-text autocomplete on or off. |
-| `:LoomComplete` | — | Manually trigger inline ghost-text completion at the cursor. |
+| `:LoomComplete` | `[range]` | Manually trigger inline ghost-text completion at the cursor, or autocomplete a visual range via live streaming inline edit. |
 | `:LoomEdit` | `[range] [prompt]` | Run inline prompt-to-edit on the current line or visual range; opens the floating prompt if `[prompt]` is omitted. |
 | `:LoomAccept` | — | Accept the active inline edit diff in the current buffer. |
 | `:LoomReject` | — | Reject the active inline edit diff and restore the original lines. |
 | `:LoomRefine` | — | Open a follow-up prompt to refine the active inline edit. |
-| `:LoomChat` | `[prompt]` | Toggle the agent chat sidebar, or send `[prompt]` directly. |
+| `:LoomChat` | `[range] [prompt]` | Toggle the agent chat sidebar, send `[prompt]` directly, or attach a visual range (code + diagnostics) to the next prompt. |
 | `:LoomChatReset` | — | Reset the agent chat session and clear the transcript. |
 | `:LoomChatStop` | — | Stop the active agent generation. |
 | `:LoomAuto` | `[on\|off\|toggle\|status]` | Toggle or inspect agent auto-approve mode (defaults to `toggle`). When enabled, `run_command` skips confirmation and `edit_buffer` applies edits live (undoable via `u`). |
@@ -353,6 +353,7 @@ Opens centered with the active model highlighted (`● <model>  [active]` via `L
 | Keymap | Mode | Scope | Action | Config Key |
 | --- | --- | --- | --- | --- |
 | `<leader>ac` | `n` | Global | Toggle agent chat sidebar | `agent.keymaps.toggle` |
+| `<leader>ac` | `x` | Global | Open agent chat with visual selection attached | `agent.keymaps.toggle` |
 | `<CR>` | `n`, `i` | `loom://input` | Send prompt to agent | — |
 | `<S-CR>` / `<C-j>` | `i` | `loom://input` | Insert newline in prompt | — |
 | `<C-c>` | `n`, `i` | `loom://input` | Stop active agent generation | — |
@@ -394,6 +395,7 @@ All highlight groups are defined with `default = true` and re-applied on `ColorS
 | `LoomActiveModel` | `DiagnosticOk` | Active model line in the floating `:LoomModels` picker |
 | `LoomActiveBadge` | `DiagnosticOk` | Active badge (`[active]`) in the floating `:LoomModels` picker |
 | `LoomPickerFilter` | `Search` | Matched filter substring in the floating `:LoomModels` picker |
+| `LoomSelection` | `Visual` | Highlighted target lines while the floating inline edit prompt is open |
 
 ---
 

@@ -26,6 +26,7 @@ local function apply_highlights()
   vim.api.nvim_set_hl(0, "LoomActiveModel", { link = "DiagnosticOk", default = true })
   vim.api.nvim_set_hl(0, "LoomActiveBadge", { link = "DiagnosticOk", default = true })
   vim.api.nvim_set_hl(0, "LoomPickerFilter", { link = "Search", default = true })
+  vim.api.nvim_set_hl(0, "LoomSelection", { link = "Visual", default = true })
 end
 
 function M._setup_highlights()
@@ -366,11 +367,20 @@ function M._register_commands()
     force = true,
   })
 
-  vim.api.nvim_create_user_command("LoomComplete", function()
+  vim.api.nvim_create_user_command("LoomComplete", function(cmd_opts)
+    if (cmd_opts.range or 0) > 0 then
+      require("loom.inline_edit").run({
+        start_line = cmd_opts.line1,
+        end_line = cmd_opts.line2,
+        prompt = "Complete and finish the selected code or comment cleanly, preserving existing code and matching surrounding style.",
+      })
+      return
+    end
     local ghost = require("loom.ghost")
     ghost.trigger({ manual = true })
   end, {
-    desc = "Manually trigger inline ghost-text completion at cursor",
+    range = true,
+    desc = "Manually trigger ghost-text completion, or autocomplete a visual range",
     force = true,
   })
 
@@ -420,14 +430,23 @@ function M._register_commands()
   vim.api.nvim_create_user_command("LoomChat", function(cmd_opts)
     local agent_ui = require("loom.agent.ui")
     local prompt = vim.trim(cmd_opts.args or "")
+    if (cmd_opts.range or 0) > 0 then
+      agent_ui.open_with_selection({
+        start_line = cmd_opts.line1,
+        end_line = cmd_opts.line2,
+        prompt = prompt ~= "" and prompt or nil,
+      })
+      return
+    end
     if prompt ~= "" then
       agent_ui.send(prompt)
     else
       agent_ui.toggle()
     end
   end, {
+    range = true,
     nargs = "*",
-    desc = "Toggle loom agent chat sidebar or send a prompt",
+    desc = "Toggle loom agent chat sidebar, send a prompt, or attach a visual selection",
     force = true,
   })
 

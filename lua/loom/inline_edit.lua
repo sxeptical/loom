@@ -5,10 +5,37 @@ local providers = require("loom.providers")
 
 local M = {}
 
+local SELECTION_NS = vim.api.nvim_create_namespace("loom_selection")
+
 local state = {
   opts = {},
   mapped_keys = {},
 }
+
+local function clear_selection_highlight(bufnr)
+  if bufnr and vim.api.nvim_buf_is_valid(bufnr) then
+    pcall(vim.api.nvim_buf_clear_namespace, bufnr, SELECTION_NS, 0, -1)
+  end
+end
+
+local function apply_selection_highlight(bufnr, start_line, end_line)
+  clear_selection_highlight(bufnr)
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+    return
+  end
+  vim.api.nvim_set_hl(0, "LoomSelection", { link = "Visual", default = true })
+  local line_count = vim.api.nvim_buf_line_count(bufnr)
+  if line_count <= 0 then
+    return
+  end
+  local first_row = math.max(0, (start_line or 1) - 1)
+  local last_row = math.min(line_count - 1, (end_line or start_line or 1) - 1)
+  for row = first_row, last_row do
+    pcall(vim.api.nvim_buf_set_extmark, bufnr, SELECTION_NS, row, 0, {
+      line_hl_group = "LoomSelection",
+    })
+  end
+end
 
 local function normalize_bufnr(bufnr)
   if not bufnr or bufnr == 0 then
@@ -341,13 +368,20 @@ function M.open_prompt(opts)
     end
   end
 
+  if not is_insert and start_line <= end_line then
+    apply_selection_highlight(bufnr, start_line, end_line)
+  else
+    clear_selection_highlight(bufnr)
+  end
+
   local ui_prompt = require("loom.ui.prompt")
-  return ui_prompt.open({
+  local ok_open, handle = pcall(ui_prompt.open, {
     title = title,
     default_text = opts.default_text,
     anchor_win = anchor_win,
     start_insert = opts.start_insert,
   }, function(text)
+    clear_selection_highlight(bufnr)
     local trimmed = vim.trim(text or "")
     if trimmed == "" then
       return
@@ -366,7 +400,29 @@ function M.open_prompt(opts)
       on_accept = opts.on_accept,
       on_reject = opts.on_reject,
     })
-  end, opts.on_cancel)
+  end, function()
+    clear_selection_highlight(bufnr)
+    if type(opts.on_cancel) == "function" then
+      opts.on_cancel()
+    end
+  end)
+
+  if not ok_open then
+    clear_selection_highlight(bufnr)
+    error(handle)
+  end
+
+  if type(handle) == "table" and type(handle.buf) == "number" and vim.api.nvim_buf_is_valid(handle.buf) then
+    vim.api.nvim_create_autocmd("BufWipeout", {
+      buffer = handle.buf,
+      once = true,
+      callback = function()
+        clear_selection_highlight(bufnr)
+      end,
+    })
+  end
+
+  return handle
 end
 
 --- Run a live streaming inline edit against `opts.bufnr` for `[start_line, end_line]`.

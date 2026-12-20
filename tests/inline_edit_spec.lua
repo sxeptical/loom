@@ -317,5 +317,153 @@ describe("loom.inline_edit", function()
       assert_match(captured_headers[2]["x-opencode-request"], "^req_%x+$")
       assert_truthy(captured_headers[1]["x-opencode-request"] ~= captured_headers[2]["x-opencode-request"])
     end)
+
+    it("highlights target lines with LoomSelection while open_prompt is open and clears on cancel and submit", function()
+      local buf = make_buf({
+        "local a = 1",
+        "local b = 2",
+        "local c = 3",
+        "local d = 4",
+        "local e = 5",
+      }, { filetype = "lua" })
+      vim.api.nvim_set_current_buf(buf)
+
+      local hl = vim.api.nvim_get_hl(0, { name = "LoomSelection" })
+      assert_eq(hl.link, "Visual")
+
+      local ns = vim.api.nvim_get_namespaces().loom_selection
+      assert_truthy(ns)
+
+      local function get_highlighted_rows()
+        local marks = vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })
+        local rows = {}
+        for _, m in ipairs(marks) do
+          assert_eq(m[4].line_hl_group, "LoomSelection")
+          table.insert(rows, m[2])
+        end
+        return rows
+      end
+
+      -- Open floating prompt for lines 2..4 -> rows 1, 2, 3 highlighted
+      local cancelled = false
+      local handle_cancel = inline_edit.open_prompt({
+        bufnr = buf,
+        start_line = 2,
+        end_line = 4,
+        start_insert = false,
+        on_cancel = function()
+          cancelled = true
+        end,
+      })
+      assert_truthy(handle_cancel)
+      assert_eq(get_highlighted_rows(), { 1, 2, 3 })
+
+      -- Cancel clears all LoomSelection extmarks
+      handle_cancel.cancel()
+      assert_eq(cancelled, true)
+      assert_eq(get_highlighted_rows(), {})
+
+      -- Open floating prompt again and submit -> clears LoomSelection extmarks and streams edit
+      local seen_req = nil
+      http._transport = {
+        stream_request = function(opts)
+          seen_req = opts
+          opts.on_sse({
+            data = vim.json.encode({
+              choices = { { delta = { content = "local b = 20\nlocal c = 30" }, finish_reason = "stop" } },
+            }),
+          })
+          opts.on_sse({ data = "[DONE]" })
+          opts.on_done({ status = 200 })
+          return { cancel = function() end, is_cancelled = function() return false end }
+        end,
+      }
+
+      local handle_submit = inline_edit.open_prompt({
+        bufnr = buf,
+        start_line = 2,
+        end_line = 3,
+        default_text = "multiply by 10",
+        start_insert = false,
+      })
+      assert_truthy(handle_submit)
+      assert_eq(get_highlighted_rows(), { 1, 2 })
+
+      handle_submit.submit()
+      assert_eq(get_highlighted_rows(), {})
+      assert_truthy(seen_req)
+      assert_match(seen_req.body.messages[2].content, "Target lines: L2%-L3")
+      assert_match(seen_req.body.messages[2].content, "Instruction:\nmultiply by 10")
+      assert_eq(inline_edit.status(buf), "review")
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), {
+        "local a = 1",
+        "local b = 20",
+        "local c = 30",
+        "local d = 4",
+        "local e = 5",
+      })
+    end)
+
+    it("supports :[range]LoomComplete via inline_edit and preserves :LoomComplete without range for ghost", function()
+      local buf = make_buf({
+        "local M = {}",
+        "-- TODO: implement add(a, b)",
+        "function M.add(a, b)",
+        "end",
+        "return M",
+      }, { filetype = "lua" })
+      vim.api.nvim_set_current_buf(buf)
+
+      local seen_req = nil
+      http._transport = {
+        stream_request = function(opts)
+          seen_req = opts
+          opts.on_sse({
+            data = vim.json.encode({
+              choices = {
+                {
+                  delta = { content = "function M.add(a, b)\n  return a + b\nend" },
+                  finish_reason = "stop",
+                },
+              },
+            }),
+          })
+          opts.on_sse({ data = "[DONE]" })
+          opts.on_done({ status = 200 })
+          return { cancel = function() end, is_cancelled = function() return false end }
+        end,
+      }
+
+      -- With a range, :2,4LoomComplete runs inline_edit on lines 2-4 with a completion prompt
+      vim.cmd("2,4LoomComplete")
+      assert_truthy(seen_req)
+      assert_match(seen_req.body.messages[2].content, "Target lines: L2%-L4")
+      assert_match(seen_req.body.messages[2].content, "Complete")
+      assert_eq(inline_edit.status(buf), "review")
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), {
+        "local M = {}",
+        "function M.add(a, b)",
+        "  return a + b",
+        "end",
+        "return M",
+      })
+
+      -- Without a range, :LoomComplete still triggers ghost.trigger({ manual = true })
+      local ghost = require("loom.ghost")
+      local orig_trigger = ghost.trigger
+      local trigger_calls = {}
+      ghost.trigger = function(opts)
+        table.insert(trigger_calls, opts)
+      end
+
+      local ok, err = pcall(function()
+        vim.cmd("LoomComplete")
+      end)
+      ghost.trigger = orig_trigger
+      assert_truthy(ok, tostring(err))
+
+      assert_eq(#trigger_calls, 1)
+      assert_eq(trigger_calls[1].manual, true)
+    end)
   end)
 end)
