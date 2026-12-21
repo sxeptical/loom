@@ -135,60 +135,6 @@ require("loom").setup({
 })
 ```
 
-### OpenAI
-
-```lua
--- export OPENAI_API_KEY="sk-..."
-require("loom").setup({
-  provider = "openai",
-  providers = {
-    openai = {
-      adapter = "openai",
-      base_url = "https://api.openai.com/v1",
-      api_key_env = "OPENAI_API_KEY",
-      model = "gpt-4o",
-      completion_model = "gpt-4o-mini",
-    },
-  },
-})
-```
-
-### Anthropic
-
-```lua
--- export ANTHROPIC_API_KEY="sk-ant-..."
-require("loom").setup({
-  provider = "anthropic",
-  providers = {
-    anthropic = {
-      adapter = "anthropic",
-      base_url = "https://api.anthropic.com/v1",
-      api_key_env = "ANTHROPIC_API_KEY",
-      model = "claude-sonnet-4-20250514",
-      completion_model = "claude-haiku-4-5-20251001",
-    },
-  },
-})
-```
-
-### Gemini
-
-```lua
--- export GEMINI_API_KEY="..."
-require("loom").setup({
-  provider = "gemini",
-  providers = {
-    gemini = {
-      adapter = "gemini",
-      base_url = "https://generativelanguage.googleapis.com/v1beta",
-      api_key_env = "GEMINI_API_KEY",
-      model = "gemini-2.5-pro",
-      completion_model = "gemini-2.5-flash",
-    },
-  },
-})
-```
-
 ### Local Ollama (no API key needed)
 
 ```lua
