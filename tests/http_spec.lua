@@ -812,6 +812,9 @@ describe("loom.http", function()
           table.insert(proxied, #proxied, "-x")
           table.insert(proxied, #proxied, proxy_url)
           table.insert(proxied, #proxied, "--proxytunnel")
+          -- A NO_PROXY variable covering 127.0.0.1 would bypass the proxy
+          table.insert(proxied, #proxied, "--noproxy")
+          table.insert(proxied, #proxied, "")
           return vim.system(proxied, sys_opts, on_exit)
         end
 
