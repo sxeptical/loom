@@ -298,7 +298,9 @@ function M.stream(req, callbacks)
     return fail("No model configured for provider")
   end
 
-  local resolved_req = vim.tbl_extend("force", {}, req, { model = model })
+  -- Identifies who produced a reply. Provider tables passed in directly may have no name.
+  local origin = string.format("%s|%s", cfg.name or "", cfg.base_url or "")
+  local resolved_req = vim.tbl_extend("force", {}, req, { model = model, origin = origin })
   local built = adapter.build_request(cfg, resolved_req)
   if is_opencode_request(cfg, built.url) then
     built.headers = built.headers or {}
@@ -313,10 +315,42 @@ function M.stream(req, callbacks)
     set_header_if_missing(built.headers, "x-opencode-request", M.new_session_id("req"))
     set_header_if_missing(built.headers, "x-opencode-client", "loom")
   end
-  local handler = adapter.create_stream_handler(callbacks)
+
+  -- The first result is final. Stop the request then: a server may keep the connection open.
+  local settled = false
+  local handle = nil
+  local function settle()
+    if settled then
+      return false
+    end
+    settled = true
+    if type(handle) == "table" and type(handle.cancel) == "function" then
+      handle.cancel()
+    end
+    return true
+  end
+  local function on_error(err)
+    if settle() and callbacks.on_error then
+      callbacks.on_error(err)
+    end
+  end
+  local handler = adapter.create_stream_handler(vim.tbl_extend("force", callbacks, {
+    on_done = function(res)
+      if not settle() then
+        return
+      end
+      if type(res) == "table" then
+        res.origin = origin
+      end
+      if callbacks.on_done then
+        callbacks.on_done(res)
+      end
+    end,
+    on_error = on_error,
+  }))
 
   local http = require("loom.http")
-  return http.stream_request({
+  handle = http.stream_request({
     url = built.url,
     method = built.method or "POST",
     headers = built.headers,
@@ -329,11 +363,13 @@ function M.stream(req, callbacks)
       handler.on_finish()
     end,
     on_error = function(err)
-      if callbacks.on_error then
-        callbacks.on_error(enrich_auth_error(err, cfg))
-      end
+      on_error(enrich_auth_error(err, cfg))
     end,
   })
+  if settled and type(handle) == "table" and type(handle.cancel) == "function" then
+    handle.cancel()
+  end
+  return handle
 end
 
 --- Fetch and normalize the list of available model IDs for a provider.

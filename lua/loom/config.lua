@@ -17,6 +17,7 @@ M.defaults = {
       api_key_env = "OPENAI_API_KEY",
       model = "gpt-4o",
       completion_model = "gpt-4o-mini",
+      send_reasoning = false,
     },
     anthropic = {
       adapter = "anthropic",
@@ -58,6 +59,7 @@ M.defaults = {
   agent = {
     width = 50,
     auto_approve = true,
+    auto_save = true,
     keymaps = {
       toggle = "<leader>ac",
     },

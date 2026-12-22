@@ -162,7 +162,7 @@ describe("loom.inline_edit", function()
       flush_scheduled()
 
       -- Verify LSP diagnostic made it into the request payload
-      local body = vim.json.decode(captured_stdin)
+      local body = vim.json.decode(parse_curl_stdin(captured_stdin).body)
       assert_eq(body.model, "deepseek-v4.1-flash")
       assert_match(body.messages[2].content, "wrong op")
 
@@ -220,6 +220,26 @@ describe("loom.inline_edit", function()
       assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "keep_a", "orig_line", "keep_b" })
       assert_truthy(#err_notices >= 1)
       assert_match(err_notices[1].msg, "upstream 500")
+    end)
+
+    it("does not refine unrelated lines when the edit can no longer be located", function()
+      local buf = vim.api.nvim_create_buf(true, false)
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "top", "old", "bot" })
+      local original_run = inline_edit.run
+      local ran = false
+      diff.start_session(buf, { start_line = 2, end_line = 2, prompt = "p" })
+      diff.update_lines(buf, { "new=1" })
+      diff.finish_streaming(buf)
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "header", "top", "new = 1", "bot" })
+      inline_edit.run = function()
+        ran = true
+      end
+      local ok, err = pcall(inline_edit.refine, buf, { prompt = "again" })
+      inline_edit.run = original_run
+      assert_truthy(ok, err)
+      assert_eq(ran, false)
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "header", "top", "new = 1", "bot" })
+      vim.api.nvim_buf_delete(buf, { force = true })
     end)
 
     it("refines an active edit against the original baseline and passes previous prompt/code", function()

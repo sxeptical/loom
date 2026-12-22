@@ -643,8 +643,16 @@ function M.refine(bufnr, opts)
     if trimmed == "" then
       return nil
     end
-    if diff.has_session(bufnr) then
+    -- The prompt may have been open for a while: use where the region is now.
+    local current = diff.get_session(bufnr)
+    if current == session then
+      orig_start, orig_end = current.start_line, current.end_line
+    end
+    if current then
       diff.reject(bufnr)
+      if current.region_lost then
+        return nil -- the user was warned; the line numbers point at unrelated text now
+      end
     end
     return M.run({
       bufnr = bufnr,

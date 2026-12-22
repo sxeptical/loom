@@ -727,6 +727,37 @@ describe("loom.providers", function()
       assert_eq(done_res.content, "ok")
     end)
 
+    it("stops the request at the first result and reports nothing after it", function()
+      config.setup({
+        state_file = false,
+        provider = "p",
+        providers = { p = { adapter = "openai", base_url = "http://localhost:1/v1", model = "m" } },
+      })
+      local cancelled, events = 0, {}
+      http._transport = {
+        stream_request = function(opts)
+          opts.on_sse({ data = "[DONE]" }) -- before the handle is returned
+          opts.on_error({ status = 200, message = "transfer closed" })
+          return {
+            cancel = function()
+              cancelled = cancelled + 1
+            end,
+          }
+        end,
+      }
+      providers.stream({ messages = { { role = "user", content = "x" } } }, {
+        on_done = function()
+          events[#events + 1] = "done"
+        end,
+        on_error = function()
+          events[#events + 1] = "error"
+        end,
+      })
+      http._transport = nil
+      assert_eq(events, { "done" })
+      assert_eq(cancelled, 1)
+    end)
+
     it("stream selects completion_model for completion role and integrates end-to-end with http._transport spawn", function()
       vim.env.OPENCODE_API_KEY = "test-opencode-key"
       local captured_stdin = nil
@@ -764,7 +795,7 @@ describe("loom.providers", function()
       flush_scheduled()
 
       assert_nil(err_res)
-      local req_body = vim.json.decode(captured_stdin)
+      local req_body = vim.json.decode(parse_curl_stdin(captured_stdin).body)
       assert_eq(req_body.model, "deepseek-v4.1-flash-fast")
       assert_eq(tokens, { "return ", "42" })
       assert_eq(done_res.content, "return 42")

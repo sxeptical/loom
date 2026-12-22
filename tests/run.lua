@@ -117,6 +117,25 @@ function _G.assert_error(fn, pattern, msg)
   end
 end
 
+--- Decode the curl config that loom.http feeds on stdin into `{ headers, body }`.
+function _G.parse_curl_stdin(stdin)
+  local unescape = { n = "\n", r = "\r", t = "\t", v = "\v" }
+  local out = { headers = {}, body = nil }
+  for line in (stdin or ""):gmatch("[^\n]+") do
+    local option, raw = line:match('^([%w%-]+) = "(.*)"$')
+    assert(option, "malformed curl config line: " .. line)
+    local value = raw:gsub("\\(.)", function(c)
+      return unescape[c] or c
+    end)
+    if option == "header" then
+      table.insert(out.headers, value)
+    elseif option == "data-raw" then
+      out.body = value
+    end
+  end
+  return out
+end
+
 function _G.flush_scheduled(timeout_ms)
   local done = false
   vim.schedule(function()

@@ -654,6 +654,9 @@ local function append_chat_block(lines, ensure_blank_before)
   if type(lines) ~= "table" or #lines == 0 then
     return nil
   end
+  -- nvim_buf_set_lines throws on embedded newlines, which provider errors often contain.
+  local text = table.concat(lines, "\n"):gsub("\r\n?", "\n")
+  lines = vim.split(text, "\n", { plain = true })
   clear_welcome()
   local start_row = with_writable_chat(function(buf)
     if is_chat_empty(buf) then
@@ -707,6 +710,11 @@ local function append_stream_delta(delta)
     render_activity_extmark()
   end
   scroll_chat_bottom()
+end
+
+--- Format a tool log entry, which must stay on one row so it can be replaced when the tool ends.
+local function format_tool_line(name, args_str, suffix)
+  return (string.format("> Tool: %s(%s) %s", name, args_str, suffix):gsub("[\r\n]+", " "))
 end
 
 local function format_tool_args(tc)
@@ -1115,7 +1123,7 @@ function M.send(prompt)
         streaming_active_line = false
         local name = (type(tc) == "table" and tc.name) or "tool"
         local args_str = format_tool_args(tc)
-        local line = string.format("> Tool: %s(%s) ...", name, args_str)
+        local line = format_tool_line(name, args_str, "...")
         pending_tool_row = append_chat_block({ line }, true)
         pending_tool_extmark_id = style_chat_line(pending_tool_row, "tool_start")
         start_activity("tool", name)
@@ -1129,7 +1137,7 @@ function M.send(prompt)
         local name = (type(tc) == "table" and tc.name) or "tool"
         local args_str = format_tool_args(tc)
         local summary = format_tool_summary(result_str, is_err)
-        local line = string.format("> Tool: %s(%s) -> %s", name, args_str, summary)
+        local line = format_tool_line(name, args_str, "-> " .. summary)
 
         local replaced = false
         local styled_row = nil
@@ -1172,6 +1180,13 @@ function M.send(prompt)
         end
         streaming_active_line = false
         stop_activity()
+        if type(res) == "table" and res.turn_limit then
+          local note = string.format(
+            '_Paused: reached the limit of %d turns. Send "continue" to keep going, or raise agent.max_turns._',
+            res.turn_limit
+          )
+          style_chat_line(append_chat_block({ note }, true), "note")
+        end
         scroll_chat_bottom()
       end)
     end,

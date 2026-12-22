@@ -96,7 +96,7 @@ local TOOL_DEFINITIONS = {
   },
   {
     name = "edit_buffer",
-    description = "Stage a live inline diff edit on a file buffer in Neovim for user review (ga to accept, gr to reject).",
+    description = "Edit a file through its Neovim buffer, as an inline diff the user can accept or reject. Accepted edits are normally saved to disk; the result says when they are not.",
     parameters = {
       type = "object",
       properties = {
@@ -501,6 +501,235 @@ local function focus_buffer_in_editor_window(bufnr, start_line)
   pcall(vim.api.nvim_win_set_cursor, target_win, { target_line, 0 })
 end
 
+local function buffer_lines(bufnr)
+  return vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+end
+
+local function is_utf8_buffer(bufnr)
+  local encoding = vim.bo[bufnr].fileencoding
+  return encoding == "" or encoding == "utf-8"
+end
+
+--- Compare a buffer with the file on disk. Returns true when no reliable comparison is possible.
+local function buffer_matches_disk(bufnr, path)
+  local bo = vim.bo[bufnr]
+  if not is_utf8_buffer(bufnr) or bo.bomb or bo.fileformat == "mac" then
+    return true
+  end
+  -- Binary mode keeps stray CRs, and getbufline() represents NUL bytes the way readfile() does.
+  local ok, disk_lines = pcall(vim.fn.readfile, path, "b")
+  if not ok then
+    return true
+  end
+  if disk_lines[#disk_lines] == "" then
+    table.remove(disk_lines)
+  end
+  if #disk_lines == 0 then
+    disk_lines = { "" }
+  end
+  if bo.fileformat == "dos" then
+    for i, line in ipairs(disk_lines) do
+      if line:sub(-1) ~= "\r" and #disk_lines > 1 then
+        return false -- saving would change this line's ending
+      end
+      disk_lines[i] = line:gsub("\r$", "")
+    end
+  end
+  return vim.deep_equal(disk_lines, vim.fn.getbufline(bufnr, 1, "$"))
+end
+
+--- True when the file's line endings were converted since the buffer was read. `:checktime` keeps
+--- the old 'fileformat', so the next write would convert them back.
+local function line_endings_changed(bufnr, path)
+  local bo = vim.bo[bufnr]
+  local formats = vim.split(vim.o.fileformats, ",", { plain = true })
+  if bo.binary or not is_utf8_buffer(bufnr) or bo.fileformat == "mac" then
+    return false
+  end
+  local ok, disk_lines = pcall(vim.fn.readfile, path, "b")
+  if not ok then
+    return false
+  end
+  if disk_lines[#disk_lines] == "" then
+    table.remove(disk_lines)
+  end
+  if #disk_lines == 0 then
+    return false
+  end
+  local on_disk = "dos"
+  for _, line in ipairs(disk_lines) do
+    if line:sub(-1) ~= "\r" then
+      on_disk = "unix"
+      break
+    end
+  end
+  return on_disk ~= bo.fileformat and vim.tbl_contains(formats, on_disk)
+end
+
+--- Reload an unmodified buffer whose file changed on disk (for example via `run_command`).
+---@return boolean changed true when the buffer text is different now
+local function sync_clean_buffer(bufnr)
+  if vim.bo[bufnr].modified or vim.bo[bufnr].buftype ~= "" or diff.has_session(bufnr) then
+    return false
+  end
+  local path = vim.api.nvim_buf_get_name(bufnr)
+  local st = uv.fs_stat(path)
+  if not st or st.type ~= "file" then
+    return false
+  end
+
+  local before = buffer_lines(bufnr)
+  local is_blank = #before == 1 and before[1] == ""
+  if is_blank or line_endings_changed(bufnr, path) then
+    -- For a buffer opened before its file existed, :checktime always asks (W13). There is no
+    -- text to lose here, so read the file directly, even an empty one: otherwise :write asks too.
+    pcall(vim.api.nvim_buf_call, bufnr, function()
+      vim.cmd("silent edit")
+    end)
+  else
+    -- `autoread` makes :checktime reload silently instead of prompting.
+    local scope = { buf = bufnr }
+    local previous = vim.api.nvim_get_option_value("autoread", scope)
+    vim.api.nvim_set_option_value("autoread", true, scope)
+    pcall(vim.cmd, "silent! checktime " .. bufnr)
+    if vim.api.nvim_buf_is_valid(bufnr) then
+      vim.api.nvim_set_option_value("autoread", previous, scope)
+    end
+  end
+  return not vim.api.nvim_buf_is_loaded(bufnr) or not vim.deep_equal(before, buffer_lines(bufnr))
+end
+
+--- True when the buffer still shows a file that has since been deleted.
+local function is_deleted_on_disk(bufnr)
+  if vim.bo[bufnr].modified or vim.bo[bufnr].buftype ~= "" or uv.fs_stat(vim.api.nvim_buf_get_name(bufnr)) then
+    return false
+  end
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, 2, false)
+  return #lines > 1 or (lines[1] or "") ~= ""
+end
+
+local function disk_stamp(path)
+  local st = uv.fs_stat(path)
+  return st and string.format("%d.%d:%d", st.mtime.sec, st.mtime.nsec, st.size) or "missing"
+end
+
+--- `:write` replaces characters the file's encoding lacks, damaging the file, so check first.
+local function fits_encoding(bufnr)
+  if is_utf8_buffer(bufnr) then
+    return true
+  end
+  local encoding = vim.bo[bufnr].fileencoding
+  local text = table.concat(buffer_lines(bufnr), "\n")
+  local encoded = vim.iconv(text, "utf-8", encoding)
+  return encoded ~= nil and vim.iconv(encoded, encoding, "utf-8") == text
+end
+
+--- First line of an error, without the Lua and Vim prefixes or the stack trace.
+local function short_error(err)
+  local line = tostring(err):match("^[^\n]*")
+  return (line:gsub("^.*Vim%([%w!]+%):", ""):gsub("^.-(E%d+:)", "%1"))
+end
+
+--- Agent edits that were accepted but could not be saved, by buffer. They let a later edit retry the
+--- save instead of mistaking the agent's own text for the user's unsaved work.
+---@type table<integer, { tick: integer, stamp: string, in_sync: boolean }>
+local unsaved_edits = {}
+
+--- Write an accepted agent edit to disk, unless that could overwrite or publish someone else's changes.
+---@param bufnr integer
+---@param session table accepted diff session
+---@param target table { path, stamp, in_sync, own_unsaved } state just before the edit was staged
+---@return table outcome { reason? = why it was not saved, changed? = text differs after saving, warning? }
+local function save_accepted_edit(bufnr, session, target)
+  local bo = vim.bo[bufnr]
+  if bo.buftype ~= "" then
+    return { reason = "it is not a regular file buffer" }
+  end
+  if not bo.modified then
+    return {}
+  end
+  if session.outside_edits or (session.was_modified and not target.own_unsaved) then
+    return { reason = "the buffer also has other unsaved changes" }
+  end
+
+  local function not_saved(reason)
+    unsaved_edits[bufnr] = {
+      tick = vim.api.nvim_buf_get_changedtick(bufnr),
+      stamp = target.stamp,
+      in_sync = target.in_sync,
+    }
+    return { reason = reason }
+  end
+
+  local cfg = config.get()
+  if type(cfg.agent) == "table" and cfg.agent.auto_save == false then
+    return not_saved("agent.auto_save is off")
+  end
+  if not target.in_sync or disk_stamp(target.path) ~= target.stamp then
+    return not_saved("the file on disk differs from what the buffer was loaded from")
+  end
+  if bo.readonly then
+    return not_saved("the file is read-only")
+  end
+  if not fits_encoding(bufnr) then
+    return not_saved(string.format("the text has characters that %s cannot store", bo.fileencoding))
+  end
+
+  local before = buffer_lines(bufnr)
+  -- 'confirm' would turn a failing write into a dialog that blocks the editor.
+  local confirm = vim.o.confirm
+  vim.o.confirm = false
+  local ok, err = pcall(vim.api.nvim_buf_call, bufnr, function()
+    vim.cmd("silent write ++p")
+  end)
+  vim.o.confirm = confirm
+
+  -- Judge by the file, not by `ok`: an on-save hook can fail after the write succeeded.
+  local loaded = vim.api.nvim_buf_is_loaded(bufnr)
+  local written = disk_stamp(target.path) ~= target.stamp or (loaded and not bo.modified)
+  if not written then
+    if not loaded then
+      return { reason = "the buffer was closed before it was written" }
+    end
+    return not_saved(ok and "the write did not complete" or short_error(err))
+  end
+
+  unsaved_edits[bufnr] = nil
+  if loaded then
+    -- Picks up hooks that rewrite the file itself, such as external formatters.
+    sync_clean_buffer(bufnr)
+  end
+  return {
+    changed = not vim.api.nvim_buf_is_loaded(bufnr) or not vim.deep_equal(before, buffer_lines(bufnr)),
+    warning = not ok and short_error(err) or nil,
+  }
+end
+
+--- Describe open workspace files whose buffer text is not on disk, for tools that only see the disk.
+---@param dir_canon string only mention files at or below this path
+---@param root_canon string
+---@return string note empty when there is nothing to report
+local function unsaved_buffers_note(dir_canon, root_canon)
+  if vim.in_fast_event() then
+    return ""
+  end
+  local names = {}
+  for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
+    if is_normal_loaded_buf(bufnr) and vim.bo[bufnr].modified then
+      local canon = canonical_path(vim.fn.fnamemodify(vim.api.nvim_buf_get_name(bufnr), ":p"))
+      if is_within_root(canon, dir_canon) then
+        names[#names + 1] = make_relpath(canon, root_canon) .. (diff.has_session(bufnr) and " (edit awaiting review)" or "")
+      end
+    end
+  end
+  if #names == 0 then
+    return ""
+  end
+  table.sort(names)
+  return "\nNote: this used the versions on disk. These files have unsaved changes in the editor: "
+    .. table.concat(names, ", ")
+end
+
 local function handle_read_file(args, opts, finish)
   if type(args.path) ~= "string" or args.path == "" then
     return finish("Missing required parameter: path", true)
@@ -549,7 +778,12 @@ local function handle_read_file(args, opts, finish)
   end
 
   local lines = nil
+  local deleted_note = ""
   if loaded_buf then
+    sync_clean_buffer(loaded_buf)
+    if is_deleted_on_disk(loaded_buf) then
+      deleted_note = "\nNote: this file no longer exists on disk. This is the old text still open in the editor."
+    end
     lines = vim.api.nvim_buf_get_lines(loaded_buf, 0, -1, false)
   else
     local st = uv.fs_stat(resolved.canon)
@@ -600,7 +834,7 @@ local function handle_read_file(args, opts, finish)
     end
   end
 
-  return finish(table.concat(out, "\n"), false)
+  return finish(table.concat(out, "\n") .. deleted_note, false)
 end
 
 local function handle_list_files(args, opts, finish)
@@ -729,6 +963,12 @@ local function handle_grep(args, opts, finish, handle)
   local st = uv.fs_stat(resolved.canon)
   if not st then
     return finish(string.format("Path not found: %s", raw_path), true)
+  end
+
+  local note = unsaved_buffers_note(resolved.canon, resolved.root_canon)
+  local finish_raw = finish
+  finish = function(text, is_error)
+    return finish_raw(is_error and text or (text .. note), is_error)
   end
 
   local use_rg = (type(opts) ~= "table" or opts.force_lua_grep ~= true) and vim.fn.executable("rg") == 1
@@ -901,7 +1141,147 @@ local function resolve_auto_approve(opts)
   return config.is_auto_approve()
 end
 
-local function handle_edit_buffer(args, opts, finish)
+--- Run `fn` now, or once the pending review on the buffer is accepted: a second edit must not
+--- silently discard the first one, or an inline edit of the user's own.
+local function when_review_free(edit, finish, handle, fn)
+  local bufnr = edit.bufnr
+  if not diff.has_session(bufnr) then
+    return fn()
+  end
+
+  vim.notify(
+    string.format("loom: the agent has another edit for %s. Accept or reject the pending one to continue.", edit.rel),
+    vim.log.levels.INFO
+  )
+  local expected = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  handle._unsubscribe = diff.on_resolved(bufnr, function(accepted, session)
+    handle._unsubscribe = nil
+    -- Leave the accept/reject call before touching the buffer again.
+    vim.schedule(function()
+      if handle._cancelled then
+        return
+      end
+      -- The line numbers only hold if the agent's own earlier edit landed exactly as it proposed.
+      local still_valid = accepted
+        and session.from_agent
+        and vim.api.nvim_buf_is_loaded(bufnr)
+        and vim.deep_equal(expected, vim.api.nvim_buf_get_lines(bufnr, 0, -1, false))
+      if not still_valid then
+        return finish(
+          string.format(
+            "Edit not applied: %s had another edit under review, which was %s, so line numbers may have changed. Read the file again before editing it.",
+            edit.rel,
+            accepted and "accepted" or "rejected or closed"
+          ),
+          true
+        )
+      end
+      local ok, err = pcall(when_review_free, edit, finish, handle, fn)
+      if not ok then
+        finish("Edit failed: " .. tostring(err), true)
+      end
+    end)
+  end)
+end
+
+--- Validate the range against the current buffer, stage the diff, and accept it in auto mode.
+local function apply_edit(edit, opts, finish)
+  local bufnr, start_line, end_line, new_lines = edit.bufnr, edit.start_line, edit.end_line, edit.new_lines
+  if sync_clean_buffer(bufnr) then
+    return finish(
+      string.format(
+        "Edit not applied: %s changed on disk, so line numbers may have changed. Read the file again before editing it.",
+        edit.rel
+      ),
+      true
+    )
+  end
+
+  local line_count = vim.api.nvim_buf_line_count(bufnr)
+  local st = uv.fs_stat(edit.path)
+  if is_deleted_on_disk(bufnr) and not (start_line == 1 and end_line >= line_count) then
+    return finish(
+      string.format(
+        "Edit not applied: %s was deleted on disk, but the editor still has its old text open. To create the file again, replace lines 1-%d.",
+        edit.rel,
+        line_count
+      ),
+      true
+    )
+  end
+  if end_line == start_line - 1 then
+    if start_line > line_count + 1 then
+      return finish(string.format("start_line %d is past end of buffer (%d lines).", start_line, line_count), true)
+    end
+    local is_blank = line_count == 1 and vim.api.nvim_buf_get_lines(bufnr, 0, 1, false)[1] == ""
+    if is_blank and start_line == 1 and #new_lines > 0 and (vim.bo[bufnr].modified or not st or st.size == 0) then
+      -- An empty buffer still shows one blank line; replace it rather than leave it at the end.
+      end_line = 1
+    end
+  else
+    if start_line > line_count then
+      return finish(string.format("start_line %d exceeds buffer line count (%d).", start_line, line_count), true)
+    end
+    end_line = math.min(end_line, line_count)
+  end
+
+  focus_buffer_in_editor_window(bufnr, start_line)
+
+  local auto = resolve_auto_approve(opts)
+  local target
+  local earlier = unsaved_edits[bufnr]
+  if vim.bo[bufnr].modified and earlier and earlier.tick == vim.api.nvim_buf_get_changedtick(bufnr) then
+    target = { path = edit.path, stamp = earlier.stamp, in_sync = earlier.in_sync, own_unsaved = true }
+  else
+    unsaved_edits[bufnr] = nil
+    target = {
+      path = edit.path,
+      stamp = disk_stamp(edit.path),
+      in_sync = vim.bo[bufnr].modified or not st or buffer_matches_disk(bufnr, edit.path),
+    }
+  end
+  local save_note = ""
+
+  local session = diff.start_session(bufnr, {
+    start_line = start_line,
+    end_line = end_line,
+    on_accept = function(session)
+      local outcome = save_accepted_edit(bufnr, session, target)
+      if outcome.reason then
+        save_note = string.format(
+          " Not saved to disk: %s. Shell commands and grep still see the old version.",
+          outcome.reason
+        )
+        if not auto then
+          vim.notify(string.format("loom: %s was not saved: %s", edit.rel, outcome.reason), vim.log.levels.WARN)
+        end
+        return
+      end
+      save_note = " Saved to disk."
+      if outcome.changed then
+        save_note = save_note .. " On-save hooks then changed the text, so read the file again before editing it."
+      end
+      if outcome.warning then
+        save_note = save_note .. " An on-save hook failed: " .. outcome.warning
+      end
+    end,
+  })
+  session.from_agent = true
+  diff.update_lines(bufnr, new_lines)
+  diff.finish_streaming(bufnr)
+
+  local where = string.format("%s (L%d-L%d, %d new lines", edit.rel, start_line, end_line, #new_lines)
+  if auto then
+    diff.accept(bufnr)
+    return finish(string.format("Applied live edit on %s; auto-approved).%s", where, save_note), false)
+  end
+  return finish(
+    string.format("Staged live edit on %s). Awaiting user review (ga accept / gr reject).", where),
+    false
+  )
+end
+
+local function handle_edit_buffer(args, opts, finish, handle)
   if type(args.path) ~= "string" or args.path == "" then
     return finish("Missing required parameter: path", true)
   end
@@ -978,58 +1358,17 @@ local function handle_edit_buffer(args, opts, finish)
     return finish(string.format("Buffer is not modifiable: %s", resolved.rel), true)
   end
 
-  local line_count = vim.api.nvim_buf_line_count(bufnr)
-  local is_insert = (end_line == start_line - 1)
-  if is_insert then
-    if start_line > line_count + 1 then
-      return finish(
-        string.format("start_line %d is past end of buffer (%d lines).", start_line, line_count),
-        true
-      )
-    end
-  else
-    if line_count > 0 and start_line > line_count then
-      return finish(
-        string.format("start_line %d exceeds buffer line count (%d).", start_line, line_count),
-        true
-      )
-    end
-    if end_line > line_count then
-      end_line = line_count
-    end
-  end
-
-  local new_lines = split_edit_lines(args.new_content)
-
-  focus_buffer_in_editor_window(bufnr, start_line)
-
-  diff.start_session(bufnr, {
+  local edit = {
+    bufnr = bufnr,
+    rel = resolved.rel,
+    path = resolved.canon,
     start_line = start_line,
     end_line = end_line,
-  })
-  diff.update_lines(bufnr, new_lines)
-  diff.finish_streaming(bufnr)
-
-  if resolve_auto_approve(opts) then
-    diff.accept(bufnr)
-    local msg = string.format(
-      "Applied live edit on %s (L%d-L%d, %d new lines; auto-approved).",
-      resolved.rel,
-      start_line,
-      end_line,
-      #new_lines
-    )
-    return finish(msg, false)
-  end
-
-  local msg = string.format(
-    "Staged live edit on %s (L%d-L%d, %d new lines). Awaiting user review (ga accept / gr reject).",
-    resolved.rel,
-    start_line,
-    end_line,
-    #new_lines
-  )
-  return finish(msg, false)
+    new_lines = split_edit_lines(args.new_content),
+  }
+  return when_review_free(edit, finish, handle, function()
+    return apply_edit(edit, opts, finish)
+  end)
 end
 
 local function truncate_bytes(text, max_bytes)
@@ -1071,6 +1410,7 @@ local function handle_run_command(args, opts, finish, handle)
       return
     end
 
+    local note = unsaved_buffers_note(resolved_cwd.root_canon, resolved_cwd.root_canon)
     local ok_sys, proc = pcall(
       vim.system,
       { "sh", "-c", command },
@@ -1105,7 +1445,7 @@ local function handle_run_command(args, opts, finish, handle)
         end
 
         local combined = truncate_bytes(table.concat(parts, "\n"), max_bytes)
-        finish(combined, false)
+        finish(combined .. note, false)
       end
     )
 
@@ -1229,6 +1569,10 @@ function M.execute(tool_call, opts, callback)
       return
     end
     handle._cancelled = true
+    if handle._unsubscribe then
+      handle._unsubscribe()
+      handle._unsubscribe = nil
+    end
     local proc = handle._proc
     handle._proc = nil
     if proc and type(proc.kill) == "function" then

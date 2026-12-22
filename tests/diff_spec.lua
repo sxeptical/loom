@@ -310,4 +310,255 @@ describe("loom.diff", function()
     assert_nil(status.get(buf4))
     assert_nil(review_bar.get(buf4))
   end)
+
+  describe("region tracking", function()
+    --- Stage `new_lines` over line 2 of { "a", "T", "d" } in a file buffer, with its own undo step.
+    local function stage(new_lines)
+      local path = vim.fn.tempname()
+      vim.fn.writefile({ "a", "T", "d" }, path)
+      vim.cmd("silent edit! " .. path)
+      local buf = vim.api.nvim_get_current_buf()
+      vim.cmd("let &undolevels = &undolevels")
+      diff.start_session(buf, { start_line = 2, end_line = 2 })
+      diff.update_lines(buf, new_lines)
+      diff.finish_streaming(buf)
+      vim.cmd("let &undolevels = &undolevels")
+      return buf, path
+    end
+
+    local function text(buf)
+      return table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), ",")
+    end
+
+    it("rejects only its own lines after edits above, at the edges, and after undo/redo", function()
+      local edits = {
+        { "call append(0, 'u')", "u,a,T,d" },
+        { "1delete", "T,d" },
+        { "1normal! ou", "a,u,T,d" },
+        { "2normal! Ou", "a,u,T,d" },
+        { "silent undo", "a,T,d" },
+        { "silent undo | silent redo", "a,T,d" },
+      }
+      for _, new_lines in ipairs({ { "N1", "N2", "N3" }, { "N" }, {} }) do
+        for _, case in ipairs(edits) do
+          local buf = stage(new_lines)
+          vim.cmd(case[1])
+          diff.reject(buf)
+          assert_eq(text(buf), case[2], case[1] .. " with " .. #new_lines .. " new lines")
+          vim.cmd("bwipeout!")
+        end
+      end
+    end)
+
+    it("finds its lines again after the whole buffer is rewritten, or leaves the text alone", function()
+      local function rewrite(buf, transform)
+        local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+        vim.api.nvim_buf_set_lines(buf, 0, -1, false, transform and transform(lines) or lines)
+      end
+
+      for _, new_lines in ipairs({ { "N1", "N2" }, {} }) do
+        local buf = stage(new_lines)
+        vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "u" })
+        rewrite(buf)
+        diff.reject(buf)
+        assert_eq(text(buf), "u,a,T,d")
+        vim.cmd("bwipeout!")
+      end
+
+      -- A formatter changed other lines, and the stream is still running
+      local buf = stage({ "N1" })
+      rewrite(buf, function(lines)
+        table.insert(lines, 1, "-- header")
+        return lines
+      end)
+      assert_eq(diff.update_lines(buf, { "N1", "N2" }), true)
+      diff.accept(buf)
+      assert_eq(text(buf), "-- header,a,N1,N2,d")
+      vim.cmd("bwipeout!")
+
+      -- The proposal itself is unrecognisable: nothing may be deleted
+      for _, finish in ipairs({ "reject", "update_lines" }) do
+        buf = stage({ "N1", "N2" })
+        rewrite(buf, function()
+          return { "a N1", "N2 d" }
+        end)
+        diff[finish](buf, { "N3" })
+        assert_eq(text(buf), "a N1,N2 d")
+        assert_eq(diff.has_session(buf), false)
+        vim.cmd("bwipeout!")
+      end
+    end)
+
+    -- `change(buf)` runs during the review; afterwards reject() must give `expected`.
+    local function check_reject(lines, first, last, proposal, change, expected)
+      local buf = vim.api.nvim_create_buf(true, false)
+      table.insert(created_bufs, buf)
+      vim.api.nvim_set_current_buf(buf)
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+      vim.cmd("let &undolevels = &undolevels")
+      diff.start_session(buf, { start_line = first, end_line = last })
+      diff.update_lines(buf, proposal)
+      diff.finish_streaming(buf)
+      vim.cmd("let &undolevels = &undolevels")
+      change(buf)
+      diff.reject(buf)
+      assert_eq(text(buf), expected)
+    end
+
+    local function set_lines(first, last, lines)
+      return function(buf)
+        vim.api.nvim_buf_set_lines(buf, first, last, false, lines)
+      end
+    end
+
+    -- What a language server sends for a formatted range of whole lines
+    local function lsp_edit(first, last, lines)
+      return function(buf)
+        vim.lsp.util.apply_text_edits({
+          {
+            range = { start = { line = first, character = 0 }, ["end"] = { line = last, character = 0 } },
+            newText = table.concat(lines, "\n") .. "\n",
+          },
+        }, buf, "utf-16")
+      end
+    end
+
+    it("never takes neighbouring code for the proposal when one edit covers both", function()
+      local lines = { "x", "", "a(p,q)", "", "old", "", "c(p,q)", "", "z" }
+      local formatted = { "a(p, q)", "", "NEW", "", "c(p, q)" }
+      for _, change in ipairs({ set_lines(2, 7, formatted), lsp_edit(2, 7, formatted) }) do
+        check_reject(lines, 5, 5, { "NEW" }, change, "x,,a(p, q),,old,,c(p, q),,z")
+      end
+
+      -- The edit covers one neighbour and one of two proposed lines, which it may also change
+      lines = { "a=1", "old", "z" }
+      check_reject(lines, 2, 2, { "n1=1", "n2" }, set_lines(0, 2, { "a = 1", "n1=1" }), "a = 1,old,z")
+      check_reject(lines, 2, 2, { "n1=1", "n2" }, set_lines(0, 2, { "a = 1", "n1 = 1" }), "a = 1,old,z")
+      check_reject(lines, 2, 2, { "n1=1", "n2" }, lsp_edit(2, 4, { "n2", "z;" }), "a=1,old,z;")
+    end)
+
+    it("follows whole-buffer formatting by language servers and filters", function()
+      check_reject(
+        { "f {", "a", "}", "g {", "old", "}" },
+        4,
+        6,
+        { "g {", "new", "}" },
+        lsp_edit(0, 6, { "f {", "  a", "}", "g {", "  new", "}" }),
+        "f {,  a,},g {,old,}"
+      )
+      check_reject({ "1", "2", "junk", "3" }, 3, 3, {}, function()
+        vim.cmd("silent %!cat")
+      end, "1,2,junk,3")
+      -- An identical line elsewhere must not be taken for the reformatted proposal
+      check_reject(
+        { "  }", "", "g", "old", "", "h" },
+        4,
+        4,
+        { "  }" },
+        set_lines(0, -1, { "  }", "", "g", "}", "", "h" }),
+        "  },,g,old,,h"
+      )
+    end)
+
+    it("leaves the text alone when sorting scattered the proposal", function()
+      check_reject({ "d", "b", "c", "a" }, 2, 2, { "z" }, function()
+        vim.cmd("%sort")
+      end, "a,c,d,z")
+    end)
+
+    it("restores the original after undo, whatever the lines have in common", function()
+      check_reject({ "if a", "x", "end", "y" }, 2, 3, { "end" }, function()
+        vim.cmd("silent undo")
+      end, "if a,x,end,y")
+      check_reject({ "d", "e" }, 1, 2, {}, function()
+        vim.cmd("silent undo | silent redo")
+      end, "d,e")
+      -- Two undos in one command bring back a line of the user's, not filter output
+      check_reject({ "u1", "u2", "u3" }, 2, 1, { "n1", "n2" }, function()
+        vim.cmd("4delete | let &undolevels = &undolevels")
+        vim.cmd("silent normal! 2u")
+      end, "u1,u2,u3")
+    end)
+
+    it("keeps lines the user typed next to the proposal or after undoing it", function()
+      local buf = stage({ "N1", "N2" })
+      vim.cmd([[execute "3normal! A\<CR>mine"]])
+      diff.reject(buf)
+      assert_eq(text(buf), "a,T,mine,d")
+      vim.cmd("bwipeout!")
+
+      buf = stage({ "N" })
+      vim.cmd("silent undo | 2normal! omine")
+      diff.reject(buf)
+      assert_eq(text(buf), "a,T,mine,d")
+      vim.cmd("bwipeout!")
+    end)
+
+    it("ignores a plain :doautocmd BufReadPost", function()
+      local buf = stage({ "N" })
+      vim.cmd("doautocmd BufReadPost")
+      assert_eq(diff.has_session(buf), true)
+      vim.cmd("bwipeout!")
+    end)
+
+    it("keeps streaming into the right place when lines are added above mid-stream", function()
+      local buf = stage({ "N1" })
+      vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "u1", "u2" })
+      diff.update_lines(buf, { "N1", "N2" })
+      assert_eq(text(buf), "u1,u2,a,N1,N2,d")
+      local session = diff.get_session(buf)
+      assert_eq({ session.start_line, session.end_line, session.current_end_line }, { 4, 4, 5 })
+      diff.reject(buf)
+      assert_eq(text(buf), "u1,u2,a,T,d")
+      vim.cmd("bwipeout!")
+    end)
+
+    it("leaves an untouched buffer unmodified after reject, but not one the user edited", function()
+      local buf = stage({ "N" })
+      diff.reject(buf)
+      assert_eq(vim.bo[buf].modified, false)
+      vim.cmd("bwipeout!")
+
+      buf = stage({ "N" })
+      vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "u" })
+      diff.reject(buf)
+      assert_eq(vim.bo[buf].modified, true)
+      vim.cmd("bwipeout!")
+    end)
+
+    it("ends the review without touching text when the file is reloaded", function()
+      local buf, path = stage({ "N" })
+      local resolved = nil
+      diff.on_resolved(buf, function(accepted)
+        resolved = accepted
+      end)
+      vim.fn.writefile({ "x", "y", "z", "w" }, path)
+      vim.cmd("silent edit!")
+      assert_eq(diff.has_session(buf), false)
+      assert_eq(resolved, false)
+      assert_eq(diff.reject(buf), false)
+      assert_eq(text(buf), "x,y,z,w")
+      assert_eq(vim.fn.maparg("ga", "n"), "")
+      vim.cmd("bwipeout!")
+    end)
+
+    it("reports resolution after on_accept, and not to unsubscribed listeners", function()
+      local buf = stage({ "N" })
+      local events = {}
+      diff.get_session(buf).on_accept = function()
+        table.insert(events, "on_accept")
+      end
+      diff.on_resolved(buf, function(accepted)
+        table.insert(events, accepted)
+      end)
+      local unsubscribe = diff.on_resolved(buf, function()
+        table.insert(events, "unsubscribed")
+      end)
+      unsubscribe()
+      diff.accept(buf)
+      assert_eq(events, { "on_accept", true })
+      assert_nil(diff.on_resolved(buf, function() end))
+      vim.cmd("bwipeout!")
+    end)
+  end)
 end)

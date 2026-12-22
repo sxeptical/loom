@@ -125,6 +125,46 @@ describe("loom.agent.ui", function()
     assert_eq(read_transcript(), "")
   end)
 
+  it("renders multi-line provider errors and tool names without throwing", function()
+    http._transport = {
+      stream_request = function(opts)
+        opts.on_error({ status = 500, message = "bad gateway\n<html>\r\n</html>" })
+        return { cancel = function() end, is_cancelled = function() return false end }
+      end,
+    }
+    assert_eq(ui.send("hi"), true)
+    flush_scheduled()
+    assert_match(read_transcript(), "> Error: [^\n]*bad gateway\n<html>\n</html>")
+
+    http._transport.stream_request = function(opts)
+      local call = { index = 0, id = "x", ["function"] = { name = "odd\nname", arguments = "{}" } }
+      if not read_transcript():find("odd", 1, true) then
+        opts.on_sse({ data = vim.json.encode({ choices = { { delta = { tool_calls = { call } } } } }) })
+      end
+      opts.on_done({ status = 200 })
+      return { cancel = function() end, is_cancelled = function() return false end }
+    end
+    assert_eq(ui.send("again"), true)
+    flush_scheduled()
+    assert_match(read_transcript(), "> Tool: odd name%(%) %->")
+    assert_eq(loop.default().status(), "idle")
+  end)
+
+  it("tells the user when the agent paused at the turn limit", function()
+    config.setup({ state_file = false, agent = { max_turns = 1 } })
+    http._transport = {
+      stream_request = function(opts)
+        local call = { index = 0, id = "x", ["function"] = { name = "list_files", arguments = "{}" } }
+        opts.on_sse({ data = vim.json.encode({ choices = { { delta = { tool_calls = { call } } } } }) })
+        opts.on_done({ status = 200 })
+        return { cancel = function() end, is_cancelled = function() return false end }
+      end,
+    }
+    assert_eq(ui.send("hi"), true)
+    flush_scheduled()
+    assert_match(read_transcript(), "Paused: reached the limit of 1 turns")
+  end)
+
   it("reflects agent:running and agent:tool in loom.status() and stops cleanly via :LoomChatStop", function()
     local cancelled = false
     http._transport = {
