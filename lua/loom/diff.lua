@@ -334,6 +334,10 @@ local function render_diff_extmarks(bufnr, start_0, original_lines, new_lines)
   end
 end
 
+local function is_inserting()
+  return vim.api.nvim_get_mode().mode:match("^[iR]") ~= nil
+end
+
 --- Record that the session owns rows `[first, last)`, together with the lines around them, which
 --- help to recognise the place again after a rewrite.
 ---@param adopted boolean|nil the rows were not written by us but taken over from an undo or redo
@@ -341,6 +345,7 @@ local function set_region(bufnr, session, first, last, adopted)
   local function line(row)
     return row >= 0 and vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1] or nil
   end
+  local previous = session._region
   session._region = {
     first = first,
     last = last,
@@ -348,6 +353,8 @@ local function set_region(bufnr, session, first, last, adopted)
     below = line(last),
     first_line = last > first and line(first) or nil,
     last_line = last > first and line(last - 1) or nil,
+    -- The first line as it was before the text being typed in insert mode.
+    insert_line = is_inserting() and previous and previous.insert_line or line(first),
     adopted = adopted,
   }
 end
@@ -466,20 +473,33 @@ local function region_stayed(bufnr, session, first, new_last)
   return current == "here" or original == "here" or (current == "gone" and original == "gone")
 end
 
---- Keep `session._region` in step with a buffer change that replaced rows `[first, last)` with
-local function is_known_block(bufnr, session, start_0, end_0)
-  local after = vim.api.nvim_buf_get_lines(bufnr, start_0, end_0, false)
-  if vim.deep_equal(after, session.original_lines) or vim.deep_equal(after, session.current_lines) then
-    return true
-  end
-  for _, block in ipairs(session._written_blocks or {}) do
-    if vim.deep_equal(after, block) then
-      return true
-    end
-  end
-  return false
+--- Identifies a version of the proposal. Streaming produces one per token, so don't keep the text.
+local function version_key(lines)
+  -- Text with NUL bytes would reach Vimscript as a Blob, which older versions of sha256() reject.
+  local text = table.concat(lines, "\n"):gsub("%z", "\1")
+  return #lines .. ":" .. vim.fn.sha256(text)
 end
 
+--- Did an undo or redo bring rows `[start_0, end_0)` back to a text this session knows? One undo
+--- steps back through every streamed version. Pressing <CR> can produce the same text, but only in
+--- insert mode, where the new rows are the user's.
+local function is_restored_version(bufnr, session, start_0, end_0)
+  if is_inserting() then
+    return false
+  end
+  local lines = vim.api.nvim_buf_get_lines(bufnr, start_0, end_0, false)
+  return session._versions[version_key(lines)] == true
+end
+
+--- Is `line` our first line, pushed down by <CR>? The user may have typed text before it first.
+local function is_first_line(region, line)
+  if line == region.first_line then
+    return true
+  end
+  return is_inserting() and region.insert_line ~= nil and vim.trim(line) == vim.trim(region.insert_line)
+end
+
+--- Keep `session._region` in step with a buffer change that replaced rows `[first, last)` with
 --- `[first, new_last)`. Runs inside `on_lines`, so it must not change the buffer.
 local function track_change(bufnr, session, first, last, new_last)
   -- Neovim shows an emptied buffer as one blank line, which belongs to nobody.
@@ -567,7 +587,7 @@ local function track_change(bufnr, session, first, last, new_last)
     and last == end_0
     and region.last_line
     and vim.api.nvim_buf_get_lines(bufnr, first, first + 1, false)[1] == region.last_line
-    and not is_known_block(bufnr, session, start_0, end_0 + delta)
+    and not is_restored_version(bufnr, session, start_0, end_0 + delta)
   then
     -- <CR> at the end of our last line: the new rows are the user's.
   elseif
@@ -575,8 +595,8 @@ local function track_change(bufnr, session, first, last, new_last)
     and first == start_0
     and last == start_0 + 1
     and region.first_line
-    and vim.api.nvim_buf_get_lines(bufnr, new_last - 1, new_last, false)[1] == region.first_line
-    and not is_known_block(bufnr, session, start_0, end_0 + delta)
+    and is_first_line(region, vim.api.nvim_buf_get_lines(bufnr, new_last - 1, new_last, false)[1])
+    and not is_restored_version(bufnr, session, start_0, end_0 + delta)
   then
     -- <CR> at the start of our first line: the new rows are the user's.
     start_0, end_0 = start_0 + delta, end_0 + delta
@@ -661,6 +681,8 @@ local function write_region(bufnr, session, start_0, end_0, lines)
     end_0 = math.max(end_0, 1) -- replace the placeholder line too
   end
   local tick = vim.api.nvim_buf_get_changedtick(bufnr)
+  session._versions[version_key(lines)] = true
+  session._region.insert_line = nil
   session._writing = true
   local ok, err = pcall(vim.api.nvim_buf_set_lines, bufnr, start_0, end_0, false, lines)
   session._writing = false
@@ -825,6 +847,7 @@ function M.start_session(bufnr, opts)
     _listeners = {},
     _line_count = line_count,
     _emptied = false,
+    _versions = { [version_key(original_lines)] = true },
     _augroup = augroup,
   }
 
@@ -837,6 +860,14 @@ function M.start_session(bufnr, opts)
     buffer = bufnr,
     callback = function()
       drop_session(session)
+    end,
+  })
+  vim.api.nvim_create_autocmd("InsertEnter", {
+    group = augroup,
+    buffer = bufnr,
+    callback = function()
+      local region = session._region
+      region.insert_line = vim.api.nvim_buf_get_lines(bufnr, region.first, region.first + 1, false)[1]
     end,
   })
   watch_buffer(bufnr)
@@ -881,8 +912,6 @@ function M.update_lines(bufnr, new_lines)
   session._last_tick = vim.api.nvim_buf_get_changedtick(bufnr)
   session.current_end_line = start_0 + #lines
   session.current_lines = vim.deepcopy(lines)
-  session._written_blocks = session._written_blocks or {}
-  table.insert(session._written_blocks, session.current_lines)
 
   render_diff_extmarks(bufnr, start_0, session.original_lines, lines)
   return true

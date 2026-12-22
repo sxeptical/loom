@@ -469,6 +469,10 @@ describe("loom.diff", function()
       )
     end)
 
+    it("handles lines with NUL bytes", function()
+      check_reject({ "a", "x\0y", "c" }, 2, 2, { "p\0q", "r" }, function() end, "a,x\0y,c")
+    end)
+
     it("leaves the text alone when sorting scattered the proposal", function()
       check_reject({ "d", "b", "c", "a" }, 2, 2, { "z" }, function()
         vim.cmd("%sort")
@@ -544,6 +548,14 @@ describe("loom.diff", function()
         vim.cmd("silent undo | silent redo")
         vim.cmd([[execute "2normal! A;"]])
       end, "a,b")
+      -- One undo steps back through every version that was streamed
+      check_reject({ "a", "T", "d" }, 2, 2, { "N1" }, function(buf)
+        for _, version in ipairs({ { "N1", "" }, { "N1", "N2" }, { "x", "y", "N1" }, { "y" }, { "z", "y" }, { "y" } }) do
+          diff.update_lines(buf, version)
+        end
+        vim.cmd("silent undo")
+        assert_eq(text(buf), "a,T,d")
+      end, "a,T,d")
       -- Two undos in one command bring back a line of the user's, not filter output
       check_reject({ "u1", "u2", "u3" }, 2, 1, { "n1", "n2" }, function()
         vim.cmd("4delete | let &undolevels = &undolevels")
@@ -584,6 +596,44 @@ describe("loom.diff", function()
       diff.reject(buf)
       assert_eq(text(buf), "a,above,T,d")
       vim.cmd("bwipeout!")
+
+      -- Text is streamed in pieces, so an earlier version often ended in the blank line that <CR> adds
+      for _, finish_first in ipairs({ true, false }) do
+        for _, tweak in ipairs({ "2normal! A;", "3normal! A;" }) do
+          buf = make_buf({ "a", "T", "d" })
+          vim.api.nvim_set_current_buf(buf)
+          diff.start_session(buf, { start_line = 2, end_line = 2 })
+          for _, version in ipairs({ { "N1" }, { "N1", "" }, { "N1", "N2" }, { "N1", "N2", "" }, { "N1", "N2" } }) do
+            diff.update_lines(buf, version)
+          end
+          if finish_first then
+            diff.finish_streaming(buf)
+          end
+          vim.cmd([[execute "3normal! A\<CR>mine"]])
+          vim.cmd(tweak)
+          diff.reject(buf)
+          assert_eq(text(buf), "a,T,mine,d")
+        end
+      end
+
+      -- Text typed in front of the first proposed line, then moved to its own line with <CR>
+      for _, first_line in ipairs({ "N1", "  N1" }) do
+        for _, first_edit in ipairs({ "3normal! A;", "2normal! A;" }) do
+          buf = stage({ first_line, "N2" })
+          vim.bo[buf].autoindent = true
+          vim.cmd(first_edit)
+          vim.cmd([[execute "2normal! Imine\<CR>"]])
+          diff.reject(buf)
+          assert_eq((text(buf):gsub(" ", "")), "a,mine,T,d")
+          vim.cmd("bwipeout!")
+        end
+      end
+
+      -- A <CR> at the end when the original, rather than an earlier version, ended in a blank line
+      check_reject({ "a", "N1", "", "d" }, 2, 3, { "N1" }, function()
+        vim.cmd([[execute "2normal! A\<CR>mine"]])
+        vim.cmd("2normal! A;")
+      end, "a,N1,,mine,d")
 
       buf = stage({ "N" })
       vim.cmd("silent undo | 2normal! omine")
