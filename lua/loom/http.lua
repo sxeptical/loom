@@ -378,6 +378,10 @@ local function build_curl_request(opts, streaming)
   else
     vim.list_extend(cmd, { "-i", "--max-time", timeout_s })
   end
+  -- Suppress proxy CONNECT response headers (which may say "200 OK" instead of
+  -- "Connection established") so they are not parsed as the origin response.
+  -- Requires curl >= 7.54.0.
+  cmd[#cmd + 1] = "--suppress-connect-headers"
   cmd[#cmd + 1] = "-X"
   cmd[#cmd + 1] = method
 

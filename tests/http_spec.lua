@@ -195,6 +195,24 @@ describe("loom.http", function()
       assert_eq(decoded_stdin, { model = "kimi-k3", stream = true })
     end)
 
+    it("passes --suppress-connect-headers for both stream_request and request_json", function()
+      local cmds = {}
+      http._transport = function(cmd, sys_opts, on_exit)
+        cmds[#cmds + 1] = cmd
+        sys_opts.stdout(nil, "HTTP/1.1 200 OK\r\n\r\n{}")
+        on_exit({ code = 0 })
+        return { kill = function() end }
+      end
+
+      http.stream_request({ url = "https://example.test/stream", on_done = function() end })
+      http.request_json({ url = "https://example.test/models", on_done = function() end })
+      flush_scheduled()
+
+      assert_eq(#cmds, 2)
+      assert_truthy(vim.tbl_contains(cmds[1], "--suppress-connect-headers"))
+      assert_truthy(vim.tbl_contains(cmds[2], "--suppress-connect-headers"))
+    end)
+
     it("skips 100 Continue and proxy 200 Connection established header blocks even when split across chunks", function()
       http._transport = function(_cmd, sys_opts, on_exit)
         sys_opts.stdout(nil, "HTTP/1.1 200 Connection established\r\n\r")
@@ -746,6 +764,86 @@ describe("loom.http", function()
         assert_nil(done)
         assert_match(failure and failure.message, "timed out waiting for data")
       end)
+    end)
+
+    it("reports 401 behind a CONNECT proxy that answers 200 OK", function()
+      local uv = vim.uv or vim.loop
+      local proxy = uv.new_tcp()
+      assert(proxy:bind("127.0.0.1", 0))
+      local clients = {}
+      proxy:listen(8, function()
+        local client = uv.new_tcp()
+        proxy:accept(client)
+        clients[#clients + 1] = client
+        local buf, tunnel_open, responded = "", false, false
+        client:read_start(function(_, chunk)
+          if not chunk then
+            return
+          end
+          buf = buf .. chunk
+          if not tunnel_open then
+            local head_end = select(2, buf:find("\r\n\r\n", 1, true))
+            if head_end then
+              tunnel_open = true
+              buf = buf:sub(head_end + 1)
+              client:write("HTTP/1.1 200 OK\r\n\r\n")
+            end
+          end
+          if tunnel_open and not responded then
+            local head_end = select(2, buf:find("\r\n\r\n", 1, true))
+            local len = tonumber(buf:lower():match("content%-length: (%d+)")) or 0
+            if head_end and #buf - head_end >= len then
+              responded = true
+              client:write(
+                'HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{"error":"bad key"}',
+                function()
+                  client:close()
+                end
+              )
+            end
+          end
+        end)
+      end)
+
+      local proxy_url = string.format("http://127.0.0.1:%d", proxy:getsockname().port)
+      local ok, err = pcall(function()
+        http._transport = function(cmd, sys_opts, on_exit)
+          local proxied = vim.list_extend({}, cmd)
+          table.insert(proxied, #proxied, "-x")
+          table.insert(proxied, #proxied, proxy_url)
+          table.insert(proxied, #proxied, "--proxytunnel")
+          return vim.system(proxied, sys_opts, on_exit)
+        end
+
+        local done, failure
+        http.stream_request({
+          url = "http://127.0.0.1:1/v1/chat/completions",
+          body = { ping = true },
+          on_done = function(res)
+            done = res
+          end,
+          on_error = function(e)
+            failure = e
+          end,
+        })
+        vim.wait(5000, function()
+          return done or failure
+        end, 5)
+        assert_nil(done)
+        assert_truthy(failure)
+        assert_eq(failure.status, 401)
+        assert_eq(failure.message, '{"error":"bad key"}')
+      end)
+
+      for _, c in ipairs(clients) do
+        if not c:is_closing() then
+          c:close()
+        end
+      end
+      proxy:close()
+      if not ok then
+        error(err, 0)
+      end
     end)
   end)
 end)
