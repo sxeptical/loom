@@ -449,6 +449,15 @@ describe("loom.diff", function()
       check_reject({ "1", "2", "junk", "3" }, 3, 3, {}, function()
         vim.cmd("silent %!cat")
       end, "1,2,junk,3")
+      -- Undoing a whole-buffer filter when the proposal starts at line 1 or spans the whole file
+      check_reject({ "old", "b", "c" }, 1, 1, { "p1", "p2" }, function()
+        vim.cmd("silent %!cat")
+        vim.cmd("silent undo")
+      end, "old,b,c")
+      check_reject({ "old", "old2" }, 1, 2, { "p1", "p2", "p3" }, function()
+        vim.cmd("silent %!cat")
+        vim.cmd("silent undo")
+      end, "old,old2")
       -- An identical line elsewhere must not be taken for the reformatted proposal
       check_reject(
         { "  }", "", "g", "old", "", "h" },
@@ -533,6 +542,10 @@ describe("loom.diff", function()
       -- Two undos in one command bring back a line of the user's, not filter output
       check_reject({ "u1", "u2", "u3" }, 2, 1, { "n1", "n2" }, function()
         vim.cmd("4delete | let &undolevels = &undolevels")
+        vim.cmd("silent normal! 2u")
+      end, "u1,u2,u3")
+      check_reject({ "u1", "u2", "u3" }, 2, 1, { "n1", "n2" }, function()
+        vim.cmd("1delete | let &undolevels = &undolevels")
         vim.cmd("silent normal! 2u")
       end, "u1,u2,u3")
     end)

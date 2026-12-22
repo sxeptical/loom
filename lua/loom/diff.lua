@@ -414,14 +414,13 @@ local function squash(line)
   return line and (line:gsub("%s+", ""))
 end
 
---- Were the lines inserted by `previous` a rewrite of the text that began at row `first`? Two undos
---- in a row look the same, but then the inserted lines can be the user's.
-local function is_filter_output(bufnr, session, previous, first)
-  local region = previous.region
-  if first < region.first or previous.first > region.last then
+--- Were the `added` lines a rewrite of the old rows `[old_first, old_last)`? Two undos in a row
+--- look the same, but then the inserted lines can be the user's.
+local function is_filter_output(bufnr, session, region, old_first, old_last, added)
+  if old_first < region.first or old_last > region.last then
     return true -- covers text around the region too, so its lines are searched for anyway
   end
-  local added, removed = previous.new_last - previous.first, previous.first - first
+  local removed = old_last - old_first
   local result = vim.api.nvim_buf_get_lines(bufnr, region.first, region.last + added - removed, false)
   for _, block in ipairs({ session.current_lines, session.original_lines }) do
     if #block > 0 and vim.deep_equal(vim.tbl_map(squash, result), vim.tbl_map(squash, block)) then
@@ -494,16 +493,22 @@ local function track_change(bufnr, session, first, last, new_last)
       -- An LSP edit at the end of the buffer first adds one blank line too many.
       session._region = previous.region
       first, last, new_last = previous.first, previous.last, first
-    elseif
-      previous.is_recent
-      and previous.first == previous.last
-      and last == previous.first
-      and is_filter_output(bufnr, session, previous, first)
-    then
-      -- A filter (`:%!fmt`, `gg=G` with 'equalprg') adds its output below the old text, then
-      -- deletes the old text.
-      session._region = previous.region
-      new_last = first + previous.new_last - previous.first
+    elseif previous.is_recent and previous.first == previous.last then
+      local added = previous.new_last - previous.first
+      if last == previous.first and is_filter_output(bufnr, session, previous.region, first, previous.first, added) then
+        -- A filter (`:%!fmt`, `gg=G` with 'equalprg') adds its output below the old text, then
+        -- deletes the old text.
+        session._region = previous.region
+        new_last = first + added
+      elseif first == previous.new_last then
+        -- Undoing a filter inserts the old text above, then deletes the rows directly below it.
+        local p0, rows, reg = previous.first, last - first, previous.region
+        local overlaps = (p0 < reg.last or (reg.first == reg.last and p0 <= reg.first)) and p0 + rows > reg.first
+        if not reg.lost and overlaps and is_filter_output(bufnr, session, reg, p0, p0 + rows, added) then
+          session._region = reg
+          first, last, new_last = p0, p0 + rows, p0 + added
+        end
+      end
     end
   end
   local change = { first = first, last = last, new_last = new_last, region = session._region, is_recent = true }
