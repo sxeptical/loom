@@ -588,6 +588,69 @@ describe("loom.agent.tools", function()
       assert_match(result[1], "Read the file again")
       table.insert(created_bufs, buf)
     end)
+
+    it("cleans up the diff session and restores lines when another plugin's on_lines throws", function()
+      local path = write_disk("on_lines.lua", { "a", "b", "c", "d" })
+      vim.cmd("silent edit " .. path)
+      local buf = vim.api.nvim_get_current_buf()
+      table.insert(created_bufs, buf)
+
+      local boom = true
+      vim.api.nvim_buf_attach(buf, false, {
+        on_lines = function()
+          if boom then
+            boom = false
+            error("boom from another plugin")
+          end
+        end,
+      })
+
+      local out1, err1 = edit("on_lines.lua", 1, 1, "A1\nA2", { auto_approve = true })
+      assert_eq(err1, true)
+      assert_match(out1, "boom from another plugin")
+      assert_eq(diff.has_session(buf), false)
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "a", "b", "c", "d" })
+      assert_eq(vim.bo[buf].modified, false)
+
+      local out2, err2 = edit("on_lines.lua", 3, 3, "C", { auto_approve = true })
+      assert_eq(err2, false)
+      assert_match(out2, "Saved to disk")
+      assert_eq(diff.has_session(buf), false)
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "a", "b", "C", "d" })
+      assert_eq(vim.fn.readfile(path), { "a", "b", "C", "d" })
+    end)
+
+    it("cleans up the diff session when a buffer becomes nomodifiable while an edit is queued", function()
+      local path = write_disk("nomod.lua", { "one", "two", "three" })
+      local _, _, buf = edit("nomod.lua", 1, 1, "ONE", { auto_approve = false })
+      local result
+      tools.execute(edit_call("nomod.lua", 2, 2, "TWO"), { cwd = tmp_dir, auto_approve = true }, function(out, is_err)
+        result = { out, is_err }
+      end)
+      flush_scheduled()
+      assert_nil(result)
+
+      vim.bo[buf].modifiable = false
+      diff.accept(buf)
+      assert_eq(
+        wait_until(function()
+          return result ~= nil
+        end, 1000, 5),
+        true
+      )
+      assert_eq(result[2], true)
+      assert_match(result[1], "Edit failed:")
+      assert_eq(diff.has_session(buf), false)
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "ONE", "two", "three" })
+
+      vim.bo[buf].modifiable = true
+      local out3, err3 = edit("nomod.lua", 3, 3, "THREE", { auto_approve = true })
+      assert_eq(err3, false)
+      assert_match(out3, "Saved to disk")
+      assert_eq(diff.has_session(buf), false)
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "ONE", "two", "THREE" })
+      assert_eq(vim.fn.readfile(path), { "ONE", "two", "THREE" })
+    end)
   end)
 
   describe("run_command", function()

@@ -658,5 +658,33 @@ describe("loom.diff", function()
       assert_nil(diff.on_resolved(buf, function() end))
       vim.cmd("bwipeout!")
     end)
+
+    it("restores original lines on reject even if another plugin's on_lines threw during update_lines", function()
+      local buf = vim.api.nvim_create_buf(true, false)
+      vim.api.nvim_set_current_buf(buf)
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "a", "T", "d" })
+      vim.bo[buf].modified = false
+
+      diff.start_session(buf, { start_line = 2, end_line = 2 })
+      local boom = true
+      vim.api.nvim_buf_attach(buf, false, {
+        on_lines = function()
+          if boom then
+            boom = false
+            error("boom from another plugin")
+          end
+        end,
+      })
+
+      local ok, err = pcall(diff.update_lines, buf, { "N1", "N2" })
+      assert_eq(ok, false)
+      assert_match(tostring(err), "boom from another plugin")
+      assert_eq(text(buf), "a,N1,N2,d")
+
+      diff.reject(buf)
+      assert_eq(text(buf), "a,T,d")
+      assert_eq(vim.bo[buf].modified, false)
+      vim.cmd("bwipeout!")
+    end)
   end)
 end)

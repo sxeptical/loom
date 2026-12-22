@@ -645,11 +645,22 @@ local function write_region(bufnr, session, start_0, end_0, lines)
   if session._emptied then
     end_0 = math.max(end_0, 1) -- replace the placeholder line too
   end
+  local tick = vim.api.nvim_buf_get_changedtick(bufnr)
   session._writing = true
   local ok, err = pcall(vim.api.nvim_buf_set_lines, bufnr, start_0, end_0, false, lines)
   session._writing = false
   if ok then
     set_region(bufnr, session, start_0, start_0 + #lines)
+  elseif
+    vim.api.nvim_buf_get_changedtick(bufnr) ~= tick
+    and vim.deep_equal(vim.api.nvim_buf_get_lines(bufnr, start_0, start_0 + #lines, false), lines)
+    and lines ~= session.original_lines
+  then
+    -- Another plugin's on_lines callback may throw after the lines are already in the buffer.
+    set_region(bufnr, session, start_0, start_0 + #lines)
+    session.current_lines = vim.deepcopy(lines)
+    session.first_write = false
+    session._last_tick = vim.api.nvim_buf_get_changedtick(bufnr)
   end
   return ok, err
 end

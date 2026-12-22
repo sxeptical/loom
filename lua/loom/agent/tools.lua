@@ -1267,8 +1267,16 @@ local function apply_edit(edit, opts, finish)
     end,
   })
   session.from_agent = true
-  diff.update_lines(bufnr, new_lines)
-  diff.finish_streaming(bufnr)
+  local ok_write, werr = pcall(function()
+    diff.update_lines(bufnr, new_lines)
+    diff.finish_streaming(bufnr)
+  end)
+  if not ok_write then
+    if diff.get_session(bufnr) == session then
+      diff.reject(bufnr)
+    end
+    return finish("Edit failed: " .. tostring(werr), true)
+  end
 
   local where = string.format("%s (L%d-L%d, %d new lines", edit.rel, start_line, end_line, #new_lines)
   if auto then
