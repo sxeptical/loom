@@ -544,6 +544,9 @@ function M.create_session(opts)
     -- A malformed provider setting can make this throw, which must not leave the run hanging.
     local ok, handle = pcall(providers.stream, req, stream_callbacks)
     if not ok then
+      if stream_settled then
+        error(handle, 0)
+      end
       stream_callbacks.on_error({ message = tostring(handle) })
       return
     end

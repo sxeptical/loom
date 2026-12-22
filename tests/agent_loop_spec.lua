@@ -513,6 +513,19 @@ describe("loom.agent.loop", function()
       assert_nil(second_request({ reasoning_content = "because" }, { send_reasoning = false }).reasoning_content)
       assert_eq(config.defaults.providers.openai.send_reasoning, false)
     end)
+
+    it("does not swallow an error thrown by the caller's own callback", function()
+      mock({ { { content = "hi" } } })
+      local session = loop.create_session({ cwd = tmp_dir, tools = tools({}) })
+      local ok, err = pcall(session.send, "go", {
+        on_done = function()
+          error("caller callback boom")
+        end,
+      })
+      assert_eq(ok, false)
+      assert_match(tostring(err), "caller callback boom")
+      assert_eq(session.status(), "idle")
+    end)
   end)
 
   it("sends the same x-opencode-session across tool turns and follow-ups, and rotates after reset()", function()
