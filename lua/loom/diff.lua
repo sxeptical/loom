@@ -467,6 +467,19 @@ local function region_stayed(bufnr, session, first, new_last)
 end
 
 --- Keep `session._region` in step with a buffer change that replaced rows `[first, last)` with
+local function is_known_block(bufnr, session, start_0, end_0)
+  local after = vim.api.nvim_buf_get_lines(bufnr, start_0, end_0, false)
+  if vim.deep_equal(after, session.original_lines) or vim.deep_equal(after, session.current_lines) then
+    return true
+  end
+  for _, block in ipairs(session._written_blocks or {}) do
+    if vim.deep_equal(after, block) then
+      return true
+    end
+  end
+  return false
+end
+
 --- `[first, new_last)`. Runs inside `on_lines`, so it must not change the buffer.
 local function track_change(bufnr, session, first, last, new_last)
   -- Neovim shows an emptied buffer as one blank line, which belongs to nobody.
@@ -503,8 +516,12 @@ local function track_change(bufnr, session, first, last, new_last)
       elseif first == previous.new_last then
         -- Undoing a filter inserts the old text above, then deletes the rows directly below it.
         local p0, rows, reg = previous.first, last - first, previous.region
-        local overlaps = (p0 < reg.last or (reg.first == reg.last and p0 <= reg.first)) and p0 + rows > reg.first
-        if not reg.lost and overlaps and is_filter_output(bufnr, session, reg, p0, p0 + rows, added) then
+        if
+          not reg.lost
+          and p0 < reg.last
+          and p0 + rows > reg.first
+          and is_filter_output(bufnr, session, reg, p0, p0 + rows, added)
+        then
           session._region = reg
           first, last, new_last = p0, p0 + rows, p0 + added
         end
@@ -540,28 +557,26 @@ local function track_change(bufnr, session, first, last, new_last)
     end
   end
 
-  local is_undo = delta > 0
-    and vim.deep_equal(vim.api.nvim_buf_get_lines(bufnr, start_0, end_0 + delta, false), session.original_lines)
   if last <= start_0 then
     start_0, end_0 = start_0 + delta, end_0 + delta
   elseif first >= end_0 then
     -- Below the region: only the neighbouring line may have changed.
   elseif
-    not is_undo
-    and delta > 0
+    delta > 0
     and first == end_0 - 1
     and last == end_0
     and region.last_line
     and vim.api.nvim_buf_get_lines(bufnr, first, first + 1, false)[1] == region.last_line
+    and not is_known_block(bufnr, session, start_0, end_0 + delta)
   then
     -- <CR> at the end of our last line: the new rows are the user's.
   elseif
-    not is_undo
-    and delta > 0
+    delta > 0
     and first == start_0
     and last == start_0 + 1
     and region.first_line
     and vim.api.nvim_buf_get_lines(bufnr, new_last - 1, new_last, false)[1] == region.first_line
+    and not is_known_block(bufnr, session, start_0, end_0 + delta)
   then
     -- <CR> at the start of our first line: the new rows are the user's.
     start_0, end_0 = start_0 + delta, end_0 + delta
@@ -866,6 +881,8 @@ function M.update_lines(bufnr, new_lines)
   session._last_tick = vim.api.nvim_buf_get_changedtick(bufnr)
   session.current_end_line = start_0 + #lines
   session.current_lines = vim.deepcopy(lines)
+  session._written_blocks = session._written_blocks or {}
+  table.insert(session._written_blocks, session.current_lines)
 
   render_diff_extmarks(bufnr, start_0, session.original_lines, lines)
   return true
