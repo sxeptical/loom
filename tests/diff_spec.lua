@@ -466,6 +466,60 @@ describe("loom.diff", function()
       end, "a,c,d,z")
     end)
 
+    it("never matches an identical block outside the changed range", function()
+      local blocks = { "{", "  v = 2", "}", "{", "  v = 1", "}" }
+      -- Rewriting record 2 with a line-count change must not jump to record 1 on reject
+      check_reject(
+        blocks,
+        5,
+        5,
+        { "  v = 2" },
+        set_lines(3, 6, { "{", "  v = {", "    2", "  }", "}" }),
+        "{,  v = 2,},{,  v = {,    2,  },}"
+      )
+
+      -- Same on a subsequent streamed update_lines: must drop session instead of rewriting record 1
+      local buf = vim.api.nvim_create_buf(true, false)
+      table.insert(created_bufs, buf)
+      vim.api.nvim_set_current_buf(buf)
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, blocks)
+      diff.start_session(buf, { start_line = 5, end_line = 5 })
+      diff.update_lines(buf, { "  v = 2" })
+      vim.api.nvim_buf_set_lines(buf, 3, 6, false, { "-- {", "--   v = 2", "-- }" })
+      assert_eq(diff.update_lines(buf, { "  v = 2", "  w = 3" }), true)
+      assert_eq(text(buf), "{,  v = 2,},-- {,  v = 2,  w = 3,-- }")
+
+      -- When lost via line-count change, later undo still recovers record 2 even after edits above
+      check_reject(blocks, 5, 5, { "  v = 2" }, function(b)
+        vim.api.nvim_buf_set_lines(b, 3, 6, false, { "{", "  v = {", "    2", "  }", "}" })
+        vim.cmd("let &undolevels = &undolevels")
+        vim.api.nvim_buf_set_lines(b, 0, 0, false, { "-- header" })
+        vim.cmd("let &undolevels = &undolevels")
+        -- Restore record 2 in-place (simulating undo of the rewrite after header insert)
+        vim.api.nvim_buf_set_lines(b, 4, 9, false, { "{", "  v = 2", "}" })
+      end, "-- header,{,  v = 2,},{,  v = 1,}")
+    end)
+
+    it("tracks a commented or suffixed block even when a proposed line also exists elsewhere", function()
+      local funcs = { "function a()", "  x()", "end", "", "function b()", "  old()", "end" }
+      check_reject(
+        funcs,
+        6,
+        7,
+        { "  new()", "end" },
+        set_lines(4, 7, { "-- function b()", "--   new()", "-- end" }),
+        "function a(),  x(),end,,-- function b(),  old(),end"
+      )
+      check_reject(
+        funcs,
+        6,
+        7,
+        { "  new()", "end" },
+        set_lines(4, 7, { "function b();", "  new();", "end;" }),
+        "function a(),  x(),end,,function b();,  old(),end"
+      )
+    end)
+
     it("restores the original after undo, whatever the lines have in common", function()
       check_reject({ "if a", "x", "end", "y" }, 2, 3, { "end" }, function()
         vim.cmd("silent undo")

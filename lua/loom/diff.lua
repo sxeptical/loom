@@ -369,9 +369,9 @@ end
 --- Find where `block` went after a rewrite. Common lines such as `end` occur many times, so both
 --- neighbouring lines have to confirm the match, or one of them plus the expected row.
 ---@return integer|nil row nil when there is no single convincing match
-local function search_block(lines, block, region, expected_row)
+local function search_block(lines, block, region, expected_row, lo, hi)
   local best, best_score, tied = nil, 0, false
-  for row = 0, #lines - #block do
+  for row = math.max(0, lo), math.min(#lines, hi) - #block do
     local matches = true
     for i = 1, #block do
       if lines[row + i] ~= block[i] then
@@ -398,10 +398,10 @@ end
 
 ---@return integer|nil first
 ---@return integer|nil last
-local function search_region(bufnr, session, expected_row)
+local function search_region(bufnr, session, expected_row, lo, hi)
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
   for _, block in ipairs({ session.current_lines, session.original_lines }) do
-    local row = search_block(lines, block, session._region, expected_row)
+    local row = search_block(lines, block, session._region, expected_row, lo, hi)
     if row then
       return row, row + #block
     end
@@ -432,7 +432,7 @@ end
 
 --- After a rewrite that kept the number of lines: are our lines still in the same rows (perhaps
 --- reformatted), or were they moved elsewhere, as `:sort` does?
-local function region_stayed(bufnr, session)
+local function region_stayed(bufnr, session, first, new_last)
   local region = session._region
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
   if region.first == region.last then
@@ -443,7 +443,7 @@ local function region_stayed(bufnr, session)
   for i, line in ipairs(lines) do
     if i > region.first and i <= region.last then
       here[squash(line)] = true
-    else
+    elseif i > first and i <= new_last then
       elsewhere[line] = true
     end
   end
@@ -516,6 +516,12 @@ local function track_change(bufnr, session, first, last, new_last)
   local region = session._region
   local start_0, end_0, delta = region.first, region.last, new_last - last
   if region.lost then
+    if last <= region.lo and first < region.lo then
+      region.first = region.first + delta
+      region.lo, region.hi = region.lo + delta, region.hi + delta
+    elseif first < region.hi or (first == region.hi and first == last) then
+      region.lo, region.hi = math.min(region.lo, first), math.max(region.hi, last) + delta
+    end
     return
   end
 
@@ -549,14 +555,15 @@ local function track_change(bufnr, session, first, last, new_last)
     else
       end_0 = first
     end
-  elseif delta ~= 0 or not region_stayed(bufnr, session) then
+  elseif delta ~= 0 or not region_stayed(bufnr, session, first, new_last) then
     local expected_row = start_0
     if first < start_0 and last <= end_0 then
       expected_row = end_0 + delta - #session.current_lines
     end
-    start_0, end_0 = search_region(bufnr, session, expected_row)
+    local lo, hi = math.min(first, region.first), math.max(new_last, region.last + delta)
+    start_0, end_0 = search_region(bufnr, session, expected_row, lo, hi)
     if not start_0 then
-      session._region = vim.tbl_extend("force", region, { lost = true })
+      session._region = vim.tbl_extend("force", region, { lost = true, lo = lo, hi = hi })
       return
     end
   end
@@ -570,7 +577,7 @@ local function locate_region(bufnr, session)
   local region = session._region
   if region.lost then
     -- An undo may have brought the lines back.
-    return search_region(bufnr, session, region.first)
+    return search_region(bufnr, session, region.first, region.lo, region.hi)
   end
   local start_0, end_0 = region.first, region.last
   local lines = vim.api.nvim_buf_get_lines(bufnr, start_0, end_0, false)
