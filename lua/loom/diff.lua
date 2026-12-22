@@ -347,6 +347,7 @@ local function set_region(bufnr, session, first, last, adopted)
     above = line(first - 1),
     below = line(last),
     first_line = last > first and line(first) or nil,
+    last_line = last > first and line(last - 1) or nil,
     adopted = adopted,
   }
 end
@@ -534,10 +535,31 @@ local function track_change(bufnr, session, first, last, new_last)
     end
   end
 
+  local is_undo = delta > 0
+    and vim.deep_equal(vim.api.nvim_buf_get_lines(bufnr, start_0, end_0 + delta, false), session.original_lines)
   if last <= start_0 then
     start_0, end_0 = start_0 + delta, end_0 + delta
   elseif first >= end_0 then
     -- Below the region: only the neighbouring line may have changed.
+  elseif
+    not is_undo
+    and delta > 0
+    and first == end_0 - 1
+    and last == end_0
+    and region.last_line
+    and vim.api.nvim_buf_get_lines(bufnr, first, first + 1, false)[1] == region.last_line
+  then
+    -- <CR> at the end of our last line: the new rows are the user's.
+  elseif
+    not is_undo
+    and delta > 0
+    and first == start_0
+    and last == start_0 + 1
+    and region.first_line
+    and vim.api.nvim_buf_get_lines(bufnr, new_last - 1, new_last, false)[1] == region.first_line
+  then
+    -- <CR> at the start of our first line: the new rows are the user's.
+    start_0, end_0 = start_0 + delta, end_0 + delta
   elseif first >= start_0 and last <= end_0 then
     end_0 = end_0 + delta
   elseif
