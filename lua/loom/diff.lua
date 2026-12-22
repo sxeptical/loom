@@ -535,7 +535,7 @@ local function track_change(bufnr, session, first, last, new_last)
     -- Text appeared where our region is empty: an undo or redo, or something the user typed.
     local added = vim.api.nvim_buf_get_lines(bufnr, first, new_last, false)
     if vim.deep_equal(added, session.original_lines) or vim.deep_equal(added, session.current_lines) then
-      set_region(bufnr, session, first, new_last, true)
+      set_region(bufnr, session, first, new_last, not vim.deep_equal(added, session.current_lines))
       return
     end
   end

@@ -539,6 +539,11 @@ describe("loom.diff", function()
       check_reject({ "d", "e" }, 1, 2, {}, function()
         vim.cmd("silent undo | silent redo")
       end, "d,e")
+      -- Redoing an insertion proposal and then editing one of its lines still rejects cleanly
+      check_reject({ "a", "b" }, 2, 1, { "p1", "p2" }, function()
+        vim.cmd("silent undo | silent redo")
+        vim.cmd([[execute "2normal! A;"]])
+      end, "a,b")
       -- Two undos in one command bring back a line of the user's, not filter output
       check_reject({ "u1", "u2", "u3" }, 2, 1, { "n1", "n2" }, function()
         vim.cmd("4delete | let &undolevels = &undolevels")
