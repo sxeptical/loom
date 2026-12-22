@@ -1197,5 +1197,71 @@ describe("loom.providers", function()
         end
       end
     end)
+
+    it("reports errors through on_error and returns a safe handle when http.stream_request throws (e.g. bad timeout_ms)", function()
+      config.setup({
+        state_file = false,
+        provider = "local_bad_timeout",
+        timeout_ms = "60s",
+        providers = {
+          local_bad_timeout = {
+            adapter = "openai",
+            base_url = "http://127.0.0.1:11434/v1",
+            model = "qwen2.5-coder",
+          },
+        },
+      })
+
+      local err_seen = nil
+      local handle = providers.stream({
+        messages = { { role = "user", content = "hi" } },
+      }, {
+        on_error = function(err)
+          err_seen = err
+        end,
+      })
+
+      assert_truthy(err_seen)
+      assert_truthy(type(err_seen.message) == "string" and err_seen.message ~= "")
+      assert_truthy(type(handle) == "table" and type(handle.cancel) == "function")
+      assert_eq(handle.is_cancelled(), false)
+      handle.cancel()
+    end)
+
+    it("reports errors through on_error and returns a safe handle when adapter.build_request throws", function()
+      config.setup({
+        state_file = false,
+        provider = "local_boom",
+        providers = {
+          local_boom = {
+            adapter = "openai",
+            base_url = "http://127.0.0.1:11434/v1",
+            model = "qwen2.5-coder",
+          },
+        },
+      })
+
+      local orig_build = openai.build_request
+      openai.build_request = function()
+        error("malformed adapter request")
+      end
+
+      local err_seen = nil
+      local ok, handle = pcall(providers.stream, {
+        messages = { { role = "user", content = "hi" } },
+      }, {
+        on_error = function(err)
+          err_seen = err
+        end,
+      })
+      openai.build_request = orig_build
+
+      assert_eq(ok, true)
+      assert_truthy(err_seen)
+      assert_match(err_seen.message, "malformed adapter request")
+      assert_truthy(type(handle) == "table" and type(handle.cancel) == "function")
+      assert_eq(handle.is_cancelled(), false)
+      handle.cancel()
+    end)
   end)
 end)

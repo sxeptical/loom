@@ -301,7 +301,13 @@ function M.stream(req, callbacks)
   -- Identifies who produced a reply. Provider tables passed in directly may have no name.
   local origin = string.format("%s|%s", cfg.name or "", cfg.base_url or "")
   local resolved_req = vim.tbl_extend("force", {}, req, { model = model, origin = origin })
-  local built = adapter.build_request(cfg, resolved_req)
+  local build_ok, built = pcall(adapter.build_request, cfg, resolved_req)
+  if not build_ok then
+    return fail(tostring(built))
+  end
+  if type(built) ~= "table" then
+    return fail("Provider adapter returned invalid request")
+  end
   if is_opencode_request(cfg, built.url) then
     built.headers = built.headers or {}
     local session_id = req.session_id
@@ -350,7 +356,7 @@ function M.stream(req, callbacks)
   }))
 
   local http = require("loom.http")
-  handle = http.stream_request({
+  local stream_ok, stream_handle = pcall(http.stream_request, {
     url = built.url,
     method = built.method or "POST",
     headers = built.headers,
@@ -366,6 +372,14 @@ function M.stream(req, callbacks)
       on_error(enrich_auth_error(err, cfg))
     end,
   })
+  if not stream_ok then
+    if settled then
+      error(stream_handle, 0)
+    end
+    on_error({ message = tostring(stream_handle) })
+    return noop_handle()
+  end
+  handle = stream_handle
   if settled and type(handle) == "table" and type(handle.cancel) == "function" then
     handle.cancel()
   end
