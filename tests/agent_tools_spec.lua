@@ -379,6 +379,79 @@ describe("loom.agent.tools", function()
       assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "agent" })
     end)
 
+    it("does not overwrite a same-size replacement with preserved timestamp during review", function()
+      local uv = vim.uv or vim.loop
+      local path = write_disk("race_same_stamp.lua", { "aaa" })
+      assert_truthy(uv.fs_utime(path, 1700000000, 1700000000))
+      local before_st = assert(uv.fs_stat(path))
+
+      local _, _, buf = edit("race_same_stamp.lua", 1, 1, "agent", { auto_approve = false })
+      vim.fn.writefile({ "bbb" }, path)
+      assert_truthy(uv.fs_utime(path, before_st.atime.sec, before_st.mtime.sec))
+      local after_st = assert(uv.fs_stat(path))
+      assert_eq(after_st.mtime.sec, before_st.mtime.sec)
+      assert_eq(after_st.mtime.nsec, before_st.mtime.nsec)
+      assert_eq(after_st.size, before_st.size)
+
+      diff.accept(buf)
+      assert_eq(vim.fn.readfile(path), { "bbb" })
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "agent" })
+      assert_eq(vim.bo[buf].modified, true)
+    end)
+
+    it("does not overwrite a same-size replacement with preserved timestamp on retry of unsaved edits", function()
+      local uv = vim.uv or vim.loop
+      config.setup({ state_file = false, agent = { auto_save = false } })
+      local path = write_disk("retry_same_stamp.lua", { "aaa", "bbb" })
+      assert_truthy(uv.fs_utime(path, 1700000000, 1700000000))
+      local before_st = assert(uv.fs_stat(path))
+
+      edit("retry_same_stamp.lua", 1, 1, "AAA")
+      vim.fn.writefile({ "xxx", "bbb" }, path)
+      assert_truthy(uv.fs_utime(path, 1700000000, 1700000000))
+      local after_st = assert(uv.fs_stat(path))
+      assert_eq(after_st.mtime.sec, before_st.mtime.sec)
+      assert_eq(after_st.mtime.nsec, before_st.mtime.nsec)
+      assert_eq(after_st.size, before_st.size)
+
+      config.setup({ state_file = false })
+      local out = edit("retry_same_stamp.lua", 2, 2, "BBB")
+      assert_match(out, "Not saved to disk: the file on disk differs from what the buffer was loaded from")
+      assert_eq(vim.fn.readfile(path), { "xxx", "bbb" })
+    end)
+
+    it("distinguishes NUL and \\1 bytes in same-size replacements with preserved timestamp", function()
+      local uv = vim.uv or vim.loop
+      local path = tmp_dir .. "/race_nul.bin"
+      local function write_bytes(bytes)
+        local fd = assert(uv.fs_open(path, "w", tonumber("644", 8)))
+        assert(uv.fs_write(fd, bytes, 0))
+        assert(uv.fs_close(fd))
+      end
+      local function read_bytes()
+        local fd = assert(uv.fs_open(path, "r", tonumber("666", 8)))
+        local fst = assert(uv.fs_fstat(fd))
+        local data = assert(uv.fs_read(fd, fst.size, 0))
+        assert(uv.fs_close(fd))
+        return data
+      end
+
+      write_bytes("a\0b\n")
+      assert_truthy(uv.fs_utime(path, 1700000000, 1700000000))
+      local before_st = assert(uv.fs_stat(path))
+
+      local _, _, buf = edit("race_nul.bin", 1, 1, "agent", { auto_approve = false })
+      write_bytes("a\1b\n")
+      assert_truthy(uv.fs_utime(path, 1700000000, 1700000000))
+      local after_st = assert(uv.fs_stat(path))
+      assert_eq(after_st.mtime.sec, before_st.mtime.sec)
+      assert_eq(after_st.mtime.nsec, before_st.mtime.nsec)
+      assert_eq(after_st.size, before_st.size)
+
+      diff.accept(buf)
+      assert_eq(read_bytes(), "a\1b\n")
+    end)
+
     it("respects agent.auto_save = false", function()
       config.setup({ state_file = false, agent = { auto_save = false } })
       local path = write_disk("off.lua", { "a" })

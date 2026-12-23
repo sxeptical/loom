@@ -608,9 +608,48 @@ local function is_deleted_on_disk(bufnr)
   return #lines > 1 or (lines[1] or "") ~= ""
 end
 
+---@return string? stamp content-and-mtime stamp, "missing", or nil when unreadable or non-regular
 local function disk_stamp(path)
-  local st = uv.fs_stat(path)
-  return st and string.format("%d.%d:%d", st.mtime.sec, st.mtime.nsec, st.size) or "missing"
+  local st, _, stat_code = uv.fs_stat(path)
+  if not st then
+    return (stat_code == "ENOENT" or stat_code == "ENOTDIR") and "missing" or nil
+  end
+  if st.type ~= "file" then
+    return nil
+  end
+
+  local fd, _, open_code = uv.fs_open(path, "r", tonumber("666", 8))
+  if not fd then
+    return (open_code == "ENOENT" or open_code == "ENOTDIR") and "missing" or nil
+  end
+
+  local fst = uv.fs_fstat(fd)
+  if not fst or fst.type ~= "file" then
+    pcall(uv.fs_close, fd)
+    return nil
+  end
+
+  local chunks = {}
+  local offset = 0
+  while true do
+    local chunk, read_err = uv.fs_read(fd, 65536, offset)
+    if read_err then
+      pcall(uv.fs_close, fd)
+      return nil
+    end
+    if not chunk or #chunk == 0 then
+      break
+    end
+    chunks[#chunks + 1] = chunk
+    offset = offset + #chunk
+  end
+  pcall(uv.fs_close, fd)
+
+  local data = table.concat(chunks)
+  -- Injectively escape NUL bytes so Vimscript never converts the string to a Blob
+  -- (older Neovim sha256() rejects Blobs) while avoiding \0/\1 collisions.
+  local safe = data:gsub("\1", "\1\1"):gsub("%z", "\1\2")
+  return string.format("file:%d.%d:%d:%s", fst.mtime.sec, fst.mtime.nsec, #data, vim.fn.sha256(safe))
 end
 
 --- `:write` replaces characters the file's encoding lacks, damaging the file, so check first.
@@ -632,7 +671,7 @@ end
 
 --- Agent edits that were accepted but could not be saved, by buffer. They let a later edit retry the
 --- save instead of mistaking the agent's own text for the user's unsaved work.
----@type table<integer, { tick: integer, stamp: string, in_sync: boolean }>
+---@type table<integer, { tick: integer, stamp: string?, in_sync: boolean }>
 local unsaved_edits = {}
 
 --- Write an accepted agent edit to disk, unless that could overwrite or publish someone else's changes.
@@ -665,7 +704,8 @@ local function save_accepted_edit(bufnr, session, target)
   if type(cfg.agent) == "table" and cfg.agent.auto_save == false then
     return not_saved("agent.auto_save is off")
   end
-  if not target.in_sync or disk_stamp(target.path) ~= target.stamp then
+  local current_stamp = disk_stamp(target.path)
+  if not target.in_sync or not target.stamp or current_stamp ~= target.stamp then
     return not_saved("the file on disk differs from what the buffer was loaded from")
   end
   if bo.readonly then
@@ -686,7 +726,11 @@ local function save_accepted_edit(bufnr, session, target)
 
   -- Judge by the file, not by `ok`: an on-save hook can fail after the write succeeded.
   local loaded = vim.api.nvim_buf_is_loaded(bufnr)
-  local written = disk_stamp(target.path) ~= target.stamp or (loaded and not bo.modified)
+  local written = loaded and not bo.modified
+  if not written then
+    local after_stamp = disk_stamp(target.path)
+    written = after_stamp ~= nil and after_stamp ~= target.stamp
+  end
   if not written then
     if not loaded then
       return { reason = "the buffer was closed before it was written" }
@@ -1234,10 +1278,11 @@ local function apply_edit(edit, opts, finish)
     target = { path = edit.path, stamp = earlier.stamp, in_sync = earlier.in_sync, own_unsaved = true }
   else
     unsaved_edits[bufnr] = nil
+    local stamp = disk_stamp(edit.path)
     target = {
       path = edit.path,
-      stamp = disk_stamp(edit.path),
-      in_sync = vim.bo[bufnr].modified or not st or buffer_matches_disk(bufnr, edit.path),
+      stamp = stamp,
+      in_sync = vim.bo[bufnr].modified or stamp == "missing" or buffer_matches_disk(bufnr, edit.path),
     }
   end
   local save_note = ""
