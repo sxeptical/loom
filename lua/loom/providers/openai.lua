@@ -71,10 +71,16 @@ local function format_tool(tool)
   }
 end
 
-local function format_messages(messages)
+---@param messages table[]|nil
+---@param reasoning_origin string|nil send back the `reasoning_content` that came from this provider
+local function format_messages(messages, reasoning_origin)
   local out = {}
   for _, msg in ipairs(messages or {}) do
     local role = msg.role
+    local reasoning = nil
+    if role == "assistant" and reasoning_origin and msg.origin == reasoning_origin then
+      reasoning = msg.reasoning_content
+    end
     if role == "assistant" and type(msg.tool_calls) == "table" and #msg.tool_calls > 0 then
       local formatted_calls = {}
       for _, tc in ipairs(msg.tool_calls) do
@@ -95,6 +101,7 @@ local function format_messages(messages)
       if type(msg.content) == "string" and msg.content ~= "" then
         entry.content = msg.content
       end
+      entry.reasoning_content = reasoning
       table.insert(out, entry)
     elseif role == "tool" then
       local content = msg.content
@@ -115,6 +122,7 @@ local function format_messages(messages)
       table.insert(out, {
         role = role,
         content = msg.content ~= nil and msg.content or "",
+        reasoning_content = reasoning,
       })
     end
   end
@@ -155,9 +163,15 @@ function M.build_request(cfg, req)
     or (req.role == "completion" and cfg.completion_model)
     or cfg.model
 
+  -- DeepSeek rejects tool conversations whose earlier `reasoning_content` is missing.
+  local has_tools = type(req.tools) == "table" and #req.tools > 0
+  local reasoning_origin = nil
+  if has_tools and cfg.send_reasoning ~= false then
+    reasoning_origin = req.origin
+  end
   local body = {
     model = model,
-    messages = format_messages(req.messages),
+    messages = format_messages(req.messages, reasoning_origin),
     stream = true,
   }
 
@@ -174,7 +188,7 @@ function M.build_request(cfg, req)
   if req.stop ~= nil then
     body.stop = req.stop
   end
-  if type(req.tools) == "table" and #req.tools > 0 then
+  if has_tools then
     local tools = {}
     for _, tool in ipairs(req.tools) do
       table.insert(tools, format_tool(tool))
@@ -202,6 +216,7 @@ function M.create_stream_handler(callbacks)
 
   local content_parts = {}
   local reasoning_parts = {}
+  local has_reasoning_content = false
   local tool_calls_by_index = {}
   local tool_call_indices = {}
   local finish_reason = nil
@@ -236,6 +251,8 @@ function M.create_stream_handler(callbacks)
       callbacks.on_done({
         content = table.concat(content_parts),
         reasoning = table.concat(reasoning_parts),
+        -- Set only when the server used this field name, so that it is safe to send back.
+        reasoning_content = has_reasoning_content and table.concat(reasoning_parts) or nil,
         tool_calls = tool_calls,
         finish_reason = finish_reason,
         usage = usage,
@@ -308,6 +325,8 @@ function M.create_stream_handler(callbacks)
     local reasoning = delta.reasoning_content
     if type(reasoning) ~= "string" then
       reasoning = delta.reasoning
+    elseif reasoning ~= "" then
+      has_reasoning_content = true
     end
     if type(reasoning) == "string" and reasoning ~= "" then
       table.insert(reasoning_parts, reasoning)

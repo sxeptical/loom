@@ -298,8 +298,16 @@ function M.stream(req, callbacks)
     return fail("No model configured for provider")
   end
 
-  local resolved_req = vim.tbl_extend("force", {}, req, { model = model })
-  local built = adapter.build_request(cfg, resolved_req)
+  -- Identifies who produced a reply. Provider tables passed in directly may have no name.
+  local origin = string.format("%s|%s", cfg.name or "", cfg.base_url or "")
+  local resolved_req = vim.tbl_extend("force", {}, req, { model = model, origin = origin })
+  local build_ok, built = pcall(adapter.build_request, cfg, resolved_req)
+  if not build_ok then
+    return fail(tostring(built))
+  end
+  if type(built) ~= "table" then
+    return fail("Provider adapter returned invalid request")
+  end
   if is_opencode_request(cfg, built.url) then
     built.headers = built.headers or {}
     local session_id = req.session_id
@@ -313,10 +321,42 @@ function M.stream(req, callbacks)
     set_header_if_missing(built.headers, "x-opencode-request", M.new_session_id("req"))
     set_header_if_missing(built.headers, "x-opencode-client", "loom")
   end
-  local handler = adapter.create_stream_handler(callbacks)
+
+  -- The first result is final. Stop the request then: a server may keep the connection open.
+  local settled = false
+  local handle = nil
+  local function settle()
+    if settled then
+      return false
+    end
+    settled = true
+    if type(handle) == "table" and type(handle.cancel) == "function" then
+      handle.cancel()
+    end
+    return true
+  end
+  local function on_error(err)
+    if settle() and callbacks.on_error then
+      callbacks.on_error(err)
+    end
+  end
+  local handler = adapter.create_stream_handler(vim.tbl_extend("force", callbacks, {
+    on_done = function(res)
+      if not settle() then
+        return
+      end
+      if type(res) == "table" then
+        res.origin = origin
+      end
+      if callbacks.on_done then
+        callbacks.on_done(res)
+      end
+    end,
+    on_error = on_error,
+  }))
 
   local http = require("loom.http")
-  return http.stream_request({
+  local stream_ok, stream_handle = pcall(http.stream_request, {
     url = built.url,
     method = built.method or "POST",
     headers = built.headers,
@@ -329,11 +369,21 @@ function M.stream(req, callbacks)
       handler.on_finish()
     end,
     on_error = function(err)
-      if callbacks.on_error then
-        callbacks.on_error(enrich_auth_error(err, cfg))
-      end
+      on_error(enrich_auth_error(err, cfg))
     end,
   })
+  if not stream_ok then
+    if settled then
+      error(stream_handle, 0)
+    end
+    on_error({ message = tostring(stream_handle) })
+    return noop_handle()
+  end
+  handle = stream_handle
+  if settled and type(handle) == "table" and type(handle.cancel) == "function" then
+    handle.cancel()
+  end
+  return handle
 end
 
 --- Fetch and normalize the list of available model IDs for a provider.

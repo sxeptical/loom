@@ -93,6 +93,8 @@ inherit the defaults shown below:
       agent = {
         width = 50,
         auto_approve = true,
+        auto_save = true,
+        max_turns = 10,
         keymaps = {
           toggle = "<leader>ac",
         },
@@ -125,7 +127,11 @@ Each provider entry accepts:
   - `api_key_env`: Environment variable read when `api_key` is not set.
   - `model`: Primary model for inline edits and agent chat.
   - `completion_model`: Fast model for inline ghost-text completions.
-  - `timeout_ms`: Optional per-provider request timeout override.
+  - `timeout_ms`: Optional per-provider timeout override. For streams it is
+    the longest wait without any data; for other requests, the total time.
+  - `send_reasoning`: Set to `false` to stop sending a model's
+    `reasoning_content` back to it in agent chats (`"openai"` adapter only).
+    DeepSeek models need it; the built-in `openai` provider turns it off.
 
 Authentication & Key Resolution~                                  *loom-auth*
   For every provider, API keys are resolved in order:
@@ -273,8 +279,8 @@ Local Ollama~
     Toggle or inspect agent auto-approve mode (defaults to `toggle`; enabled
     by default via `agent.auto_approve = true`). When enabled, `run_command`
     executes without `vim.fn.confirm` and `edit_buffer` immediately applies
-    edits live (still undoable via `u`). Disable via `:LoomAuto off`, `A` in
-    chat, or `agent = { auto_approve = false }`.
+    edits live (still undoable via `u`) and saves them. Disable via
+    `:LoomAuto off`, `A` in chat, or `agent = { auto_approve = false }`.
 
 ==============================================================================
 5. KEYMAPS                                                      *loom-keymaps*
@@ -371,6 +377,12 @@ The multi-file agent exposes six workspace-scoped Neovim tools:
                      `agent = { auto_approve = false }`, `:LoomAuto off`, or
                      `A` in chat. Set `end_line` to `start_line - 1` for pure
                      insertion or `new_content = ""` for deletion.
+                     Accepted edits are saved to disk unless the buffer also
+                     has your own unsaved changes, the file changed on disk,
+                     or `agent.auto_save` is `false`. After undoing a saved
+                     edit with `u`, save the file again. A second edit to a
+                     file waits until you accept or reject the one under
+                     review.
 
   `run_command`      Parameters: `command` (required), `cwd` (optional).
                      Executes a shell command via `sh -c` immediately without
@@ -379,6 +391,11 @@ The multi-file agent exposes six workspace-scoped Neovim tools:
                      (`vim.fn.confirm`) when disabled via
                      `agent = { auto_approve = false }`, `:LoomAuto off`, or
                      `A` in chat, with a 30s timeout and 8192-byte output cap.
+                     Commands see files as they are on disk, so the result
+                     lists any files with unsaved changes.
+
+The agent pauses after `agent.max_turns` model turns (default 10) for one
+message. Send another message, such as "continue", to keep going.
 
 ==============================================================================
 7. HIGHLIGHT GROUPS                                          *loom-highlights*

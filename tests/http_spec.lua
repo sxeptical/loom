@@ -185,13 +185,32 @@ describe("loom.http", function()
 
       -- Verify curl command and stdin JSON payload
       local cmd_str = table.concat(captured_cmd, " ")
-      assert_match(cmd_str, "^curl %-sS %-N %-%-no%-buffer %-i")
-      assert_match(cmd_str, "%-%-max%-time 13")
-      assert_match(cmd_str, "%-d @%-")
+      assert_match(cmd_str, "^curl %-sS %-N %-%-no%-buffer ")
+      -- A healthy stream must not have a total time limit, not even one from .curlrc
+      assert_match(cmd_str, " %-D %- %-%-connect%-timeout 13 %-%-max%-time 0 ")
+      assert_match(cmd_str, "%-K %-")
       assert_match(cmd_str, "https://example%.test/v1/chat/completions$")
       assert_eq(captured_opts.text, false)
-      local decoded_stdin = vim.json.decode(captured_opts.stdin)
+      local decoded_stdin = vim.json.decode(parse_curl_stdin(captured_opts.stdin).body)
       assert_eq(decoded_stdin, { model = "kimi-k3", stream = true })
+    end)
+
+    it("passes --suppress-connect-headers for both stream_request and request_json", function()
+      local cmds = {}
+      http._transport = function(cmd, sys_opts, on_exit)
+        cmds[#cmds + 1] = cmd
+        sys_opts.stdout(nil, "HTTP/1.1 200 OK\r\n\r\n{}")
+        on_exit({ code = 0 })
+        return { kill = function() end }
+      end
+
+      http.stream_request({ url = "https://example.test/stream", on_done = function() end })
+      http.request_json({ url = "https://example.test/models", on_done = function() end })
+      flush_scheduled()
+
+      assert_eq(#cmds, 2)
+      assert_truthy(vim.tbl_contains(cmds[1], "--suppress-connect-headers"))
+      assert_truthy(vim.tbl_contains(cmds[2], "--suppress-connect-headers"))
     end)
 
     it("skips 100 Continue and proxy 200 Connection established header blocks even when split across chunks", function()
@@ -361,9 +380,9 @@ describe("loom.http", function()
     end)
 
     it("deduplicates request headers case-insensitively with canonical casing winning", function()
-      local captured_cmd = nil
-      http._transport = function(cmd, sys_opts, on_exit)
-        captured_cmd = cmd
+      local captured_stdin = nil
+      http._transport = function(_cmd, sys_opts, on_exit)
+        captured_stdin = sys_opts.stdin
         sys_opts.stdout(nil, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: ok\n\n")
         on_exit({ code = 0 })
         return { kill = function() end }
@@ -383,20 +402,17 @@ describe("loom.http", function()
       })
 
       flush_scheduled()
-      assert_truthy(captured_cmd)
+      assert_truthy(captured_stdin)
 
       local header_args = {}
       local auth_headers = {}
       local ct_headers = {}
-      for i = 1, #captured_cmd do
-        if captured_cmd[i] == "-H" then
-          local h = captured_cmd[i + 1]
-          table.insert(header_args, h)
-          if h:lower():match("^authorization:") then
-            table.insert(auth_headers, h)
-          elseif h:lower():match("^content%-type:") then
-            table.insert(ct_headers, h)
-          end
+      for _, h in ipairs(parse_curl_stdin(captured_stdin).headers) do
+        table.insert(header_args, h)
+        if h:lower():match("^authorization:") then
+          table.insert(auth_headers, h)
+        elseif h:lower():match("^content%-type:") then
+          table.insert(ct_headers, h)
         end
       end
 
@@ -406,9 +422,9 @@ describe("loom.http", function()
     end)
 
     it("does not emit duplicate Content-Type when lowercase content-type is passed with a table body", function()
-      local captured_cmd = nil
-      http._transport = function(cmd, sys_opts, on_exit)
-        captured_cmd = cmd
+      local captured_stdin = nil
+      http._transport = function(_cmd, sys_opts, on_exit)
+        captured_stdin = sys_opts.stdin
         sys_opts.stdout(nil, "HTTP/1.1 200 OK\r\n\r\ndata: ok\n\n")
         on_exit({ code = 0 })
         return { kill = function() end }
@@ -425,9 +441,9 @@ describe("loom.http", function()
 
       flush_scheduled()
       local ct_headers = {}
-      for i = 1, #captured_cmd do
-        if captured_cmd[i] == "-H" and captured_cmd[i + 1]:lower():match("^content%-type:") then
-          table.insert(ct_headers, captured_cmd[i + 1])
+      for _, h in ipairs(parse_curl_stdin(captured_stdin).headers) do
+        if h:lower():match("^content%-type:") then
+          table.insert(ct_headers, h)
         end
       end
       assert_eq(ct_headers, { "content-type: application/vnd.custom+json" })
@@ -522,9 +538,9 @@ describe("loom.http", function()
     end)
 
     it("deduplicates Authorization and Accept headers case-insensitively", function()
-      local captured_cmd = nil
-      http._transport = function(cmd, sys_opts, on_exit)
-        captured_cmd = cmd
+      local captured_stdin = nil
+      http._transport = function(_cmd, sys_opts, on_exit)
+        captured_stdin = sys_opts.stdin
         sys_opts.stdout(nil, 'HTTP/1.1 200 OK\r\n\r\n{"data":[]}')
         on_exit({ code = 0 })
         return { kill = function() end }
@@ -544,19 +560,293 @@ describe("loom.http", function()
       flush_scheduled()
       local auth_headers = {}
       local accept_headers = {}
-      for i = 1, #captured_cmd do
-        if captured_cmd[i] == "-H" then
-          local h = captured_cmd[i + 1]
-          if h:lower():match("^authorization:") then
-            table.insert(auth_headers, h)
-          elseif h:lower():match("^accept:") then
-            table.insert(accept_headers, h)
-          end
+      for _, h in ipairs(parse_curl_stdin(captured_stdin).headers) do
+        if h:lower():match("^authorization:") then
+          table.insert(auth_headers, h)
+        elseif h:lower():match("^accept:") then
+          table.insert(accept_headers, h)
         end
       end
 
       assert_eq(auth_headers, { "Authorization: Bearer canonical" })
       assert_eq(accept_headers, { "Accept: application/json" })
+    end)
+  end)
+
+  describe("real curl against a loopback server", function()
+    --- Serve one connection; `respond(client, raw_request)` runs once the full request arrived.
+    local function with_server(respond, fn)
+      local uv = vim.uv or vim.loop
+      local server = uv.new_tcp()
+      assert(server:bind("127.0.0.1", 0))
+      local clients = {}
+      server:listen(8, function()
+        local client = uv.new_tcp()
+        server:accept(client)
+        clients[#clients + 1] = client
+        local raw, responded = "", false
+        client:read_start(function(_, chunk)
+          raw = raw .. (chunk or "")
+          local head_end = select(2, raw:find("\r\n\r\n", 1, true))
+          local len = tonumber(raw:lower():match("content%-length: (%d+)")) or 0
+          if not responded and head_end and #raw - head_end >= len then
+            responded = true
+            respond(client, raw)
+          end
+        end)
+      end)
+      local ok, err = pcall(fn, string.format("http://127.0.0.1:%d/", server:getsockname().port))
+      for _, c in ipairs(clients) do
+        if not c:is_closing() then
+          c:close()
+        end
+      end
+      server:close()
+      if not ok then
+        error(err, 0)
+      end
+    end
+
+    it("keeps the API key and prompt out of argv yet delivers both byte-for-byte", function()
+      local raw_request
+      local body = { text = 'quote " slash \\ \\n tab\t nl\n cr\r vt\v @file \u{65e5}\u{1F680} end\\' }
+      with_server(function(client, raw)
+        raw_request = raw
+        client:write("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\ndata: ok\n\n", function()
+          client:close()
+        end)
+      end, function(url)
+        local argv, done, failure
+        http._transport = function(cmd, sys_opts, on_exit)
+          argv = table.concat(cmd, " ")
+          return vim.system(cmd, sys_opts, on_exit)
+        end
+        http.stream_request({
+          url = url,
+          headers = { Authorization = 'Bearer sk-secret"\\x' },
+          body = body,
+          on_done = function()
+            done = true
+          end,
+          on_error = function(e)
+            failure = e
+          end,
+        })
+        vim.wait(5000, function()
+          return done or failure
+        end, 5)
+        assert_nil(failure)
+        assert_truthy(done)
+        assert_nil(argv:find("sk-secret", 1, true), "API key leaked into argv")
+        assert_nil(argv:find("slash", 1, true), "prompt leaked into argv")
+      end)
+      assert_truthy(raw_request:find('Authorization: Bearer sk-secret"\\x\r\n', 1, true))
+      assert_eq(vim.json.decode(raw_request:match("\r\n\r\n(.*)$")), body)
+    end)
+
+    it("reports the HTTP status when the response stalls after its headers", function()
+      local failure
+      with_server(function(client)
+        client:write("HTTP/1.1 401 Unauthorized\r\nContent-Length: 50\r\n\r\n")
+      end, function(url)
+        http.stream_request({
+          url = url,
+          timeout_ms = 1000,
+          on_error = function(err)
+            failure = err
+          end,
+        })
+        vim.wait(5000, function()
+          return failure
+        end, 5)
+      end)
+      assert_eq(failure and failure.status, 401)
+      assert_match(failure.message, "timed out waiting for data")
+    end)
+
+    it("cancels running requests and removes their files when Neovim exits", function()
+      local path, killed
+      http._transport = function(_, sys_opts)
+        path = sys_opts.stdin:match('data%-binary = "@([^"]+)"')
+        return {
+          kill = function()
+            killed = true
+          end,
+        }
+      end
+      http.stream_request({ url = "https://example.test/", body = ("x"):rep(200 * 1024) })
+      assert_truthy((vim.uv or vim.loop).fs_stat(path))
+      vim.api.nvim_exec_autocmds("VimLeavePre", { group = "LoomHttp" })
+      assert_eq(killed, true)
+      assert_nil((vim.uv or vim.loop).fs_stat(path))
+    end)
+
+    it("sends large and binary bodies through a private temp file and removes it", function()
+      for _, body in ipairs({ ("x"):rep(200 * 1024), "a\0b" }) do
+        local raw_request, path, mode, done
+        with_server(function(client, raw)
+          raw_request = raw
+          client:write("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}", function()
+            client:close()
+          end)
+        end, function(url)
+          http._transport = function(cmd, sys_opts, on_exit)
+            path = sys_opts.stdin:match('data%-binary = "@([^"]+)"')
+            mode = (vim.uv or vim.loop).fs_stat(path).mode % 512
+            assert_nil(sys_opts.stdin:find(body, 1, true))
+            return vim.system(cmd, sys_opts, on_exit)
+          end
+          http.request_json({
+            url = url,
+            body = body,
+            on_done = function()
+              done = true
+            end,
+          })
+          vim.wait(5000, function()
+            return done
+          end, 5)
+        end)
+        assert_truthy(done)
+        assert_eq(raw_request:match("\r\n\r\n(.*)$") == body, true)
+        assert_eq(mode, 384) -- 0600
+        assert_nil((vim.uv or vim.loop).fs_stat(path))
+      end
+    end)
+
+    it("lets an active stream outlive timeout_ms but fails a silent one", function()
+      local uv = vim.uv or vim.loop
+      local function stream(url)
+        local events, done, failure = 0, nil, nil
+        http.stream_request({
+          url = url,
+          body = {},
+          timeout_ms = 1000,
+          on_sse = function()
+            events = events + 1
+          end,
+          on_done = function()
+            done = true
+          end,
+          on_error = function(e)
+            failure = e
+          end,
+        })
+        vim.wait(8000, function()
+          return done or failure
+        end, 5)
+        return events, done, failure
+      end
+
+      with_server(function(client)
+        client:write("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+        local sent, timer = 0, uv.new_timer()
+        timer:start(0, 250, function()
+          sent = sent + 1
+          client:write("data: tick\n\n")
+          if sent == 10 then
+            timer:close()
+            client:shutdown(function()
+              client:close()
+            end)
+          end
+        end)
+      end, function(url)
+        local events, done, failure = stream(url)
+        assert_nil(failure)
+        assert_truthy(done)
+        assert_eq(events, 10)
+      end)
+
+      -- Never answers at all: the limit must also cover the wait for the first byte.
+      with_server(function() end, function(url)
+        local _, done, failure = stream(url)
+        assert_nil(done)
+        assert_match(failure and failure.message, "timed out waiting for data")
+      end)
+    end)
+
+    it("reports 401 behind a CONNECT proxy that answers 200 OK", function()
+      local uv = vim.uv or vim.loop
+      local proxy = uv.new_tcp()
+      assert(proxy:bind("127.0.0.1", 0))
+      local clients = {}
+      proxy:listen(8, function()
+        local client = uv.new_tcp()
+        proxy:accept(client)
+        clients[#clients + 1] = client
+        local buf, tunnel_open, responded = "", false, false
+        client:read_start(function(_, chunk)
+          if not chunk then
+            return
+          end
+          buf = buf .. chunk
+          if not tunnel_open then
+            local head_end = select(2, buf:find("\r\n\r\n", 1, true))
+            if head_end then
+              tunnel_open = true
+              buf = buf:sub(head_end + 1)
+              client:write("HTTP/1.1 200 OK\r\n\r\n")
+            end
+          end
+          if tunnel_open and not responded then
+            local head_end = select(2, buf:find("\r\n\r\n", 1, true))
+            local len = tonumber(buf:lower():match("content%-length: (%d+)")) or 0
+            if head_end and #buf - head_end >= len then
+              responded = true
+              client:write(
+                'HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{"error":"bad key"}',
+                function()
+                  client:close()
+                end
+              )
+            end
+          end
+        end)
+      end)
+
+      local proxy_url = string.format("http://127.0.0.1:%d", proxy:getsockname().port)
+      local ok, err = pcall(function()
+        http._transport = function(cmd, sys_opts, on_exit)
+          local proxied = vim.list_extend({}, cmd)
+          table.insert(proxied, #proxied, "-x")
+          table.insert(proxied, #proxied, proxy_url)
+          table.insert(proxied, #proxied, "--proxytunnel")
+          -- A NO_PROXY variable covering 127.0.0.1 would bypass the proxy
+          table.insert(proxied, #proxied, "--noproxy")
+          table.insert(proxied, #proxied, "")
+          return vim.system(proxied, sys_opts, on_exit)
+        end
+
+        local done, failure
+        http.stream_request({
+          url = "http://127.0.0.1:1/v1/chat/completions",
+          body = { ping = true },
+          on_done = function(res)
+            done = res
+          end,
+          on_error = function(e)
+            failure = e
+          end,
+        })
+        vim.wait(5000, function()
+          return done or failure
+        end, 5)
+        assert_nil(done)
+        assert_truthy(failure)
+        assert_eq(failure.status, 401)
+        assert_eq(failure.message, '{"error":"bad key"}')
+      end)
+
+      for _, c in ipairs(clients) do
+        if not c:is_closing() then
+          c:close()
+        end
+      end
+      proxy:close()
+      if not ok then
+        error(err, 0)
+      end
     end)
   end)
 end)

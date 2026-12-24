@@ -308,6 +308,424 @@ describe("loom.agent.tools", function()
     end)
   end)
 
+  describe("edit_buffer and the file on disk", function()
+    local function edit_call(path, first, last, content)
+      return {
+        name = "edit_buffer",
+        arguments = { path = path, start_line = first, end_line = last, new_content = content },
+      }
+    end
+
+    local function edit(path, first, last, content, opts)
+      local out, is_err = exec_sync(
+        edit_call(path, first, last, content),
+        vim.tbl_extend("force", { cwd = tmp_dir, auto_approve = true }, opts or {})
+      )
+      local buf = vim.fn.bufnr(tmp_dir .. "/" .. path)
+      if buf > 0 then
+        table.insert(created_bufs, buf)
+      end
+      return out, is_err, buf
+    end
+
+    local function run(command)
+      return (exec_sync({ name = "run_command", arguments = { command = command } }, { cwd = tmp_dir, auto_approve = true }))
+    end
+
+    it("saves approved edits so run_command and grep see them", function()
+      local path = write_disk("s.lua", { "old", "z" })
+      local out, is_err, buf = edit("s.lua", 1, 1, "new")
+      assert_eq(is_err, false)
+      assert_match(out, "Saved to disk")
+      assert_eq(vim.fn.readfile(path), { "new", "z" })
+      assert_eq(vim.bo[buf].modified, false)
+      assert_match(run("cat s.lua"), "new")
+      assert_match((exec_sync({ name = "grep", arguments = { pattern = "new" } }, { cwd = tmp_dir })), "s%.lua:1:new")
+    end)
+
+    it("saves a staged edit only once the user accepts it", function()
+      local path = write_disk("ask.lua", { "old" })
+      local _, _, buf = edit("ask.lua", 1, 1, "new", { auto_approve = false })
+      assert_eq(vim.fn.readfile(path), { "old" })
+      local out = run("cat ask.lua")
+      assert_match(out, "old")
+      assert_match(out, "ask%.lua %(edit awaiting review%)")
+      diff.accept(buf)
+      assert_eq(vim.fn.readfile(path), { "new" })
+    end)
+
+    it("creates new files, including parent directories, without a stray blank line", function()
+      local out = edit("sub/dir/new.lua", 1, 0, "one\ntwo\n")
+      assert_match(out, "Saved to disk")
+      assert_eq(vim.fn.readfile(tmp_dir .. "/sub/dir/new.lua"), { "one", "two" })
+    end)
+
+    it("does not save over the user's own unsaved changes, and says so", function()
+      local path = write_disk("mine.lua", { "a", "b" })
+      vim.cmd("silent edit " .. path)
+      vim.api.nvim_buf_set_lines(0, 0, 0, false, { "user" })
+      local out = edit("mine.lua", 3, 3, "B")
+      assert_match(out, "Not saved to disk: the buffer also has other unsaved changes")
+      assert_eq(vim.fn.readfile(path), { "a", "b" })
+      assert_match(run("cat mine.lua"), "unsaved changes in the editor: mine%.lua")
+    end)
+
+    it("does not overwrite a file that changed on disk during review", function()
+      local path = write_disk("race.lua", { "a" })
+      local _, _, buf = edit("race.lua", 1, 1, "agent", { auto_approve = false })
+      vim.fn.writefile({ "someone else" }, path)
+      diff.accept(buf)
+      assert_eq(vim.fn.readfile(path), { "someone else" })
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "agent" })
+    end)
+
+    it("does not overwrite a same-size replacement with preserved timestamp during review", function()
+      local uv = vim.uv or vim.loop
+      local path = write_disk("race_same_stamp.lua", { "aaa" })
+      assert_truthy(uv.fs_utime(path, 1700000000, 1700000000))
+      local before_st = assert(uv.fs_stat(path))
+
+      local _, _, buf = edit("race_same_stamp.lua", 1, 1, "agent", { auto_approve = false })
+      vim.fn.writefile({ "bbb" }, path)
+      assert_truthy(uv.fs_utime(path, before_st.atime.sec, before_st.mtime.sec))
+      local after_st = assert(uv.fs_stat(path))
+      assert_eq(after_st.mtime.sec, before_st.mtime.sec)
+      assert_eq(after_st.mtime.nsec, before_st.mtime.nsec)
+      assert_eq(after_st.size, before_st.size)
+
+      diff.accept(buf)
+      assert_eq(vim.fn.readfile(path), { "bbb" })
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "agent" })
+      assert_eq(vim.bo[buf].modified, true)
+    end)
+
+    it("does not overwrite a same-size replacement with preserved timestamp on retry of unsaved edits", function()
+      local uv = vim.uv or vim.loop
+      config.setup({ state_file = false, agent = { auto_save = false } })
+      local path = write_disk("retry_same_stamp.lua", { "aaa", "bbb" })
+      assert_truthy(uv.fs_utime(path, 1700000000, 1700000000))
+      local before_st = assert(uv.fs_stat(path))
+
+      edit("retry_same_stamp.lua", 1, 1, "AAA")
+      vim.fn.writefile({ "xxx", "bbb" }, path)
+      assert_truthy(uv.fs_utime(path, 1700000000, 1700000000))
+      local after_st = assert(uv.fs_stat(path))
+      assert_eq(after_st.mtime.sec, before_st.mtime.sec)
+      assert_eq(after_st.mtime.nsec, before_st.mtime.nsec)
+      assert_eq(after_st.size, before_st.size)
+
+      config.setup({ state_file = false })
+      local out = edit("retry_same_stamp.lua", 2, 2, "BBB")
+      assert_match(out, "Not saved to disk: the file on disk differs from what the buffer was loaded from")
+      assert_eq(vim.fn.readfile(path), { "xxx", "bbb" })
+    end)
+
+    it("distinguishes NUL and \\1 bytes in same-size replacements with preserved timestamp", function()
+      local uv = vim.uv or vim.loop
+      local path = tmp_dir .. "/race_nul.bin"
+      local function write_bytes(bytes)
+        local fd = assert(uv.fs_open(path, "w", tonumber("644", 8)))
+        assert(uv.fs_write(fd, bytes, 0))
+        assert(uv.fs_close(fd))
+      end
+      local function read_bytes()
+        local fd = assert(uv.fs_open(path, "r", tonumber("666", 8)))
+        local fst = assert(uv.fs_fstat(fd))
+        local data = assert(uv.fs_read(fd, fst.size, 0))
+        assert(uv.fs_close(fd))
+        return data
+      end
+
+      write_bytes("a\0b\n")
+      assert_truthy(uv.fs_utime(path, 1700000000, 1700000000))
+      local before_st = assert(uv.fs_stat(path))
+
+      local _, _, buf = edit("race_nul.bin", 1, 1, "agent", { auto_approve = false })
+      write_bytes("a\1b\n")
+      assert_truthy(uv.fs_utime(path, 1700000000, 1700000000))
+      local after_st = assert(uv.fs_stat(path))
+      assert_eq(after_st.mtime.sec, before_st.mtime.sec)
+      assert_eq(after_st.mtime.nsec, before_st.mtime.nsec)
+      assert_eq(after_st.size, before_st.size)
+
+      diff.accept(buf)
+      assert_eq(read_bytes(), "a\1b\n")
+    end)
+
+    it("respects agent.auto_save = false", function()
+      config.setup({ state_file = false, agent = { auto_save = false } })
+      local path = write_disk("off.lua", { "a" })
+      assert_match(edit("off.lua", 1, 1, "b"), "Not saved to disk: agent%.auto_save is off")
+      assert_eq(vim.fn.readfile(path), { "a" })
+    end)
+
+    it("tells the agent to re-read when an on-save hook reformats the file", function()
+      write_disk("fmt.lua", { "a" })
+      local id = vim.api.nvim_create_autocmd("BufWritePre", {
+        pattern = "*fmt.lua",
+        callback = function()
+          vim.api.nvim_buf_set_lines(0, 0, 0, false, { "-- header" })
+        end,
+      })
+      local out = edit("fmt.lua", 1, 1, "b")
+      vim.api.nvim_del_autocmd(id)
+      assert_match(out, "read the file again")
+    end)
+
+    it("notices when an on-save hook rewrites the file behind the buffer", function()
+      local path = write_disk("ext.lua", { "a", "", "", "b" })
+      local id = vim.api.nvim_create_autocmd("BufWritePost", {
+        pattern = "*ext.lua",
+        callback = function()
+          vim.fn.writefile({ "A", "", "b" }, path)
+        end,
+      })
+      local out, _, buf = edit("ext.lua", 1, 1, "A")
+      vim.api.nvim_del_autocmd(id)
+      assert_match(out, "read the file again")
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "A", "", "b" })
+    end)
+
+    it("reports a save as done when only a later hook failed", function()
+      local path = write_disk("hook.lua", { "a" })
+      local id = vim.api.nvim_create_autocmd("BufWritePost", { pattern = "*hook.lua", command = "NoSuchCommand" })
+      local out = edit("hook.lua", 1, 1, "b")
+      vim.api.nvim_del_autocmd(id)
+      assert_eq(vim.fn.readfile(path), { "b" })
+      assert_match(out, "Saved to disk%. An on%-save hook failed: E492")
+      assert_nil(out:find("traceback", 1, true))
+    end)
+
+    it("refuses an edit whose line numbers predate a change on disk", function()
+      local path = write_disk("moved.lua", { "one", "two" })
+      edit("moved.lua", 1, 1, "ONE")
+      vim.fn.writefile({ "header", "ONE", "two" }, path)
+      local out, is_err = edit("moved.lua", 2, 2, "TWO")
+      assert_eq(is_err, true)
+      assert_match(out, "changed on disk")
+      assert_eq(vim.fn.readfile(path), { "header", "ONE", "two" })
+      assert_match(edit("moved.lua", 3, 3, "TWO"), "Saved to disk")
+    end)
+
+    it("reads a file created after its empty buffer was opened", function()
+      vim.cmd("silent edit " .. tmp_dir .. "/late.lua")
+      table.insert(created_bufs, vim.api.nvim_get_current_buf())
+      run("echo created > late.lua")
+      assert_match((exec_sync({ name = "read_file", arguments = { path = "late.lua" } }, { cwd = tmp_dir })), "1: created")
+    end)
+
+    it("never writes a deleted file's old text back unless the edit replaces all of it", function()
+      local path = write_disk("gone.lua", { "old1", "old2" })
+      edit("gone.lua", 1, 1, "old one")
+      run("rm gone.lua")
+      local read = exec_sync({ name = "read_file", arguments = { path = "gone.lua" } }, { cwd = tmp_dir })
+      assert_match(read, "no longer exists on disk")
+      local out, is_err = edit("gone.lua", 1, 0, "fresh")
+      assert_eq(is_err, true)
+      assert_match(out, "replace lines 1%-2")
+      assert_eq(vim.fn.filereadable(path), 0)
+      assert_match(edit("gone.lua", 1, 2, "fresh"), "Saved to disk")
+      assert_eq(vim.fn.readfile(path), { "fresh" })
+    end)
+
+    it("does not write read-only files, and blames the right cause on the next edit too", function()
+      local path = write_disk("ro.lua", { "a", "b" })
+      vim.fn.setfperm(path, "r--r--r--")
+      vim.o.confirm = true
+      local first, second = edit("ro.lua", 1, 1, "A"), edit("ro.lua", 2, 2, "B")
+      local confirm = vim.o.confirm
+      vim.o.confirm = false
+      assert_eq(confirm, true)
+      assert_match(first, "Not saved to disk: the file is read%-only")
+      assert_match(second, "Not saved to disk: the file is read%-only")
+      assert_eq(vim.fn.readfile(path), { "a", "b" })
+    end)
+
+    it("saves into an empty file that was touched after it was opened", function()
+      for _, name in ipairs({ "existing.py", "new.py" }) do
+        if name == "existing.py" then
+          write_disk(name, {})
+        end
+        vim.cmd("silent edit " .. tmp_dir .. "/" .. name)
+        table.insert(created_bufs, vim.api.nvim_get_current_buf())
+        run("sleep 0.05; touch -t 203001010000 " .. name)
+        assert_match(edit(name, 1, 1, "x = 1"), "Saved to disk")
+        assert_eq(vim.fn.readfile(tmp_dir .. "/" .. name), { "x = 1" })
+      end
+    end)
+
+    it("keeps line endings that a command converted", function()
+      for _, case in ipairs({ { "\r", "" }, { "", "\r" } }) do
+        local from, to = case[1], case[2]
+        local path = tmp_dir .. "/eol" .. #from .. ".txt"
+        vim.fn.writefile({ "a" .. from, "b" .. from, "" }, path, "b")
+        vim.cmd("silent edit " .. path)
+        table.insert(created_bufs, vim.api.nvim_get_current_buf())
+        vim.fn.writefile({ "a" .. to, "b" .. to, "" }, path, "b")
+        assert_match(edit("eol" .. #from .. ".txt", 2, 2, "B"), "Saved to disk")
+        assert_eq(vim.fn.readfile(path, "b"), { "a" .. to, "B" .. to, "" })
+      end
+    end)
+
+    it("retries the save of its own earlier edit", function()
+      config.setup({ state_file = false, agent = { auto_save = false } })
+      local path = write_disk("retry.lua", { "a", "b" })
+      edit("retry.lua", 1, 1, "A")
+      config.setup({ state_file = false })
+      assert_match(edit("retry.lua", 2, 2, "B"), "Saved to disk")
+      assert_eq(vim.fn.readfile(path), { "A", "B" })
+    end)
+
+    it("saves mixed line endings, but not text the file's encoding cannot hold", function()
+      local path = tmp_dir .. "/mixed.txt"
+      vim.fn.writefile({ "a\r", "b", "" }, path, "b")
+      assert_match(edit("mixed.txt", 2, 2, "B"), "Saved to disk")
+      assert_eq(vim.fn.readfile(path, "b"), { "a\r", "B", "" })
+
+      path = tmp_dir .. "/latin1.txt"
+      vim.fn.writefile({ "caf\xe9", "x", "" }, path, "b")
+      assert_match(edit("latin1.txt", 2, 2, "a \u{2192} b"), "characters that latin1 cannot store")
+      assert_eq(vim.fn.readfile(path, "b"), { "caf\xe9", "x", "" })
+    end)
+
+    it("reloads a clean buffer that a command changed on disk before reading or editing it", function()
+      local path = write_disk("gen.lua", { "a", "b" })
+      edit("gen.lua", 1, 1, "A")
+      run("printf 'one\\ntwo\\nthree\\n' > gen.lua")
+      assert_match((exec_sync({ name = "read_file", arguments = { path = "gen.lua" } }, { cwd = tmp_dir })), "3: three")
+      assert_match(edit("gen.lua", 3, 3, "THREE"), "Saved to disk")
+      assert_eq(vim.fn.readfile(path), { "one", "two", "THREE" })
+    end)
+
+    it("queues a second edit to a file until the first is accepted, keeping both", function()
+      local path = write_disk("two.lua", { "one", "two", "three" })
+      local _, _, buf = edit("two.lua", 1, 1, "ONE", { auto_approve = false })
+      local result
+      tools.execute(edit_call("two.lua", 3, 3, "THREE"), { cwd = tmp_dir, auto_approve = false }, function(out, is_err)
+        result = { out, is_err }
+      end)
+      flush_scheduled()
+      assert_nil(result)
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "ONE", "two", "three" })
+
+      diff.accept(buf)
+      wait_until(function()
+        return result ~= nil
+      end, 1000, 5)
+      assert_eq(result[2], false)
+      assert_match(result[1], "Staged live edit")
+      diff.accept(buf)
+      assert_eq(vim.fn.readfile(path), { "ONE", "two", "THREE" })
+    end)
+
+    it("fails a queued edit when the first is rejected, and drops it when cancelled", function()
+      write_disk("rej.lua", { "one", "two" })
+      local _, _, buf = edit("rej.lua", 1, 1, "ONE", { auto_approve = false })
+      local result
+      tools.execute(edit_call("rej.lua", 2, 2, "TWO"), { cwd = tmp_dir, auto_approve = true }, function(out, is_err)
+        result = { out, is_err }
+      end)
+      diff.reject(buf)
+      wait_until(function()
+        return result ~= nil
+      end, 1000, 5)
+      assert_eq(result[2], true)
+      assert_match(result[1], "Read the file again")
+
+      edit("rej.lua", 1, 1, "ONE", { auto_approve = false })
+      local handle = tools.execute(edit_call("rej.lua", 2, 2, "TWO"), { cwd = tmp_dir, auto_approve = true }, function() end)
+      handle.cancel()
+      diff.accept(buf)
+      flush_scheduled()
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "ONE", "two" })
+    end)
+
+    it("never discards the user's own pending inline edit", function()
+      local path = write_disk("inline.lua", { "one", "two" })
+      vim.cmd("silent edit " .. path)
+      local buf = vim.api.nvim_get_current_buf()
+      diff.start_session(buf, { start_line = 1, end_line = 1 })
+      diff.update_lines(buf, { "user edit" })
+      diff.finish_streaming(buf)
+      local result
+      tools.execute(edit_call("inline.lua", 2, 2, "TWO"), { cwd = tmp_dir, auto_approve = true }, function(out, is_err)
+        result = { out, is_err }
+      end)
+      flush_scheduled()
+      assert_nil(result)
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "user edit", "two" })
+      diff.accept(buf)
+      wait_until(function()
+        return result ~= nil
+      end, 1000, 5)
+      assert_match(result[1], "Read the file again")
+      table.insert(created_bufs, buf)
+    end)
+
+    it("cleans up the diff session and restores lines when another plugin's on_lines throws", function()
+      local path = write_disk("on_lines.lua", { "a", "b", "c", "d" })
+      vim.cmd("silent edit " .. path)
+      local buf = vim.api.nvim_get_current_buf()
+      table.insert(created_bufs, buf)
+
+      local boom = true
+      vim.api.nvim_buf_attach(buf, false, {
+        on_lines = function()
+          if boom then
+            boom = false
+            error("boom from another plugin")
+          end
+        end,
+      })
+
+      local out1, err1 = edit("on_lines.lua", 1, 1, "A1\nA2", { auto_approve = true })
+      assert_eq(err1, true)
+      assert_match(out1, "boom from another plugin")
+      assert_eq(diff.has_session(buf), false)
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "a", "b", "c", "d" })
+      assert_eq(vim.bo[buf].modified, false)
+
+      local out2, err2 = edit("on_lines.lua", 3, 3, "C", { auto_approve = true })
+      assert_eq(err2, false)
+      assert_match(out2, "Saved to disk")
+      assert_eq(diff.has_session(buf), false)
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "a", "b", "C", "d" })
+      assert_eq(vim.fn.readfile(path), { "a", "b", "C", "d" })
+    end)
+
+    it("cleans up the diff session when a buffer becomes nomodifiable while an edit is queued", function()
+      local path = write_disk("nomod.lua", { "one", "two", "three" })
+      local _, _, buf = edit("nomod.lua", 1, 1, "ONE", { auto_approve = false })
+      local result
+      tools.execute(edit_call("nomod.lua", 2, 2, "TWO"), { cwd = tmp_dir, auto_approve = true }, function(out, is_err)
+        result = { out, is_err }
+      end)
+      flush_scheduled()
+      assert_nil(result)
+
+      vim.bo[buf].modifiable = false
+      diff.accept(buf)
+      assert_eq(
+        wait_until(function()
+          return result ~= nil
+        end, 1000, 5),
+        true
+      )
+      assert_eq(result[2], true)
+      assert_match(result[1], "Edit failed:")
+      assert_eq(diff.has_session(buf), false)
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "ONE", "two", "three" })
+
+      vim.bo[buf].modifiable = true
+      local out3, err3 = edit("nomod.lua", 3, 3, "THREE", { auto_approve = true })
+      assert_eq(err3, false)
+      assert_match(out3, "Saved to disk")
+      assert_eq(diff.has_session(buf), false)
+      assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "ONE", "two", "THREE" })
+      assert_eq(vim.fn.readfile(path), { "ONE", "two", "THREE" })
+    end)
+  end)
+
   describe("run_command", function()
     it("never executes when confirmation is denied and executes with exit code + stdout when approved", function()
       local sentinel = tmp_dir .. "/should_not_exist"

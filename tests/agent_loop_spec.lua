@@ -54,7 +54,7 @@ describe("loom.agent.loop", function()
     local captured_bodies = {}
     http._transport = function(_cmd, sys_opts, on_exit)
       turn = turn + 1
-      table.insert(captured_bodies, vim.json.decode(sys_opts.stdin))
+      table.insert(captured_bodies, vim.json.decode(parse_curl_stdin(sys_opts.stdin).body))
       sys_opts.stdout(nil, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
 
       if turn == 1 then
@@ -342,6 +342,192 @@ describe("loom.agent.loop", function()
     assert_eq(tool_end_called, false)
   end)
 
+  describe("conversation history", function()
+    local bodies
+
+    --- Mock provider: each entry of `replies` is a list of deltas for one request.
+    local function mock(replies)
+      bodies = {}
+      http._transport = {
+        stream_request = function(opts)
+          table.insert(bodies, vim.deepcopy(opts.body))
+          for _, delta in ipairs(replies[#bodies] or { { content = "ok" } }) do
+            opts.on_sse({ data = vim.json.encode({ choices = { { delta = delta } } }) })
+          end
+          opts.on_sse({ data = "[DONE]" })
+          opts.on_done({ status = 200 })
+          return { cancel = function() end, is_cancelled = function() return false end }
+        end,
+      }
+    end
+
+    local function calls(...)
+      local out = {}
+      for i, id in ipairs({ ... }) do
+        out[i] = { index = i - 1, id = id, ["function"] = { name = "slow_tool", arguments = "{}" } }
+      end
+      return { tool_calls = out }
+    end
+
+    --- Tools that finish at once, except call ids in `hang`, which never do.
+    local function tools(hang)
+      return {
+        definitions = function()
+          return { { name = "slow_tool", description = "", parameters = { type = "object", properties = {} } } }
+        end,
+        execute = function(tc, _, cb)
+          if not hang[tc.id] then
+            cb("done " .. tc.id, false)
+          end
+          return { cancel = function() end }
+        end,
+      }
+    end
+
+    local function send(session, text)
+      local result
+      session.send(text, {
+        on_done = function(res)
+          result = res
+        end,
+      })
+      flush_scheduled()
+      return result
+    end
+
+    --- Every tool call must be followed by exactly one result, in order.
+    local function assert_all_answered(messages)
+      for i, msg in ipairs(messages) do
+        for j, tc in ipairs(msg.tool_calls or {}) do
+          local reply = messages[i + j] or {}
+          assert_eq({ reply.role, reply.tool_call_id }, { "tool", tc.id })
+        end
+      end
+    end
+
+    it("answers unfinished tool calls on stop() so the chat can continue", function()
+      mock({ { calls("a", "b", "c") } })
+      local session = loop.create_session({ cwd = tmp_dir, tools = tools({ b = true }) })
+      send(session, "go")
+      assert_eq(session.status(), "tool")
+      session.stop()
+      session.stop()
+
+      assert_truthy(send(session, "next"))
+      assert_all_answered(bodies[2].messages)
+      local roles = vim.tbl_map(function(m)
+        return m.role
+      end, bodies[2].messages)
+      assert_eq(roles, { "system", "user", "assistant", "tool", "tool", "tool", "user" })
+      assert_eq(bodies[2].messages[4].content, "done a")
+      assert_match(bodies[2].messages[5].content, "Stopped by the user")
+    end)
+
+    it("reports an invalid provider setting instead of staying busy", function()
+      config.setup({
+        state_file = false,
+        provider = "bad",
+        providers = {
+          bad = { adapter = "openai", base_url = "http://localhost:1/v1", model = "m", timeout_ms = "60s" },
+        },
+      })
+      http._transport = nil
+      local session = loop.create_session({ cwd = tmp_dir, tools = tools({}) })
+      local failure
+      session.send("go", {
+        on_error = function(err)
+          failure = err
+        end,
+      })
+      flush_scheduled()
+      assert_truthy(failure)
+      assert_eq(session.status(), "idle")
+    end)
+
+    it("ignores a connection error that arrives after the reply was complete", function()
+      mock({ { calls("a") } })
+      local stream = http._transport.stream_request
+      local late_error
+      http._transport.stream_request = function(opts)
+        late_error = late_error or opts.on_error
+        return stream(opts)
+      end
+      local finish_tool
+      local slow = tools({})
+      slow.execute = function(_, _, cb)
+        finish_tool = cb
+        return { cancel = function() end }
+      end
+      local session = loop.create_session({ cwd = tmp_dir, tools = slow })
+      local failure
+      session.send("go", {
+        on_error = function(err)
+          failure = err
+        end,
+      })
+      late_error({ status = 200, code = 18, message = "transfer closed" })
+      flush_scheduled()
+      assert_eq(session.status(), "tool")
+      finish_tool("done", false)
+      flush_scheduled()
+      assert_nil(failure)
+      assert_eq(session.status(), "idle")
+      assert_all_answered(bodies[2].messages)
+    end)
+
+    it("does not send one provider's reasoning to another", function()
+      config.setup({
+        state_file = false,
+        providers = { other = { adapter = "openai", base_url = "https://other.test/v1", api_key = "k", model = "m" } },
+      })
+      mock({ { { reasoning_content = "private" }, calls("a") } })
+      local session = loop.create_session({ cwd = tmp_dir, tools = tools({}) })
+      send(session, "go")
+      assert_eq(bodies[2].messages[3].reasoning_content, "private")
+      config.get().provider = "other"
+      send(session, "next")
+      assert_nil(bodies[3].messages[3].reasoning_content)
+    end)
+
+    it("reports the turn limit and leaves the chat usable", function()
+      mock({ { calls("a") }, { calls("b") } })
+      local session = loop.create_session({ cwd = tmp_dir, max_turns = 2, tools = tools({}) })
+      local res = send(session, "go")
+      assert_eq(res.turn_limit, 2)
+
+      res = send(session, "continue")
+      assert_nil(res.turn_limit)
+      assert_all_answered(bodies[3].messages)
+      assert_match(bodies[3].messages[6].content, "Not executed: the limit of 2 turns")
+    end)
+
+    it("sends reasoning_content back, unless send_reasoning is false or the server used another field", function()
+      local function second_request(first_delta, provider_opts)
+        config.setup({ state_file = false, providers = { opencode_go = provider_opts or {} } })
+        mock({ { first_delta, calls("a") } })
+        send(loop.create_session({ cwd = tmp_dir, tools = tools({}) }), "go")
+        return bodies[2].messages[3]
+      end
+      assert_eq(second_request({ reasoning_content = "because" }).reasoning_content, "because")
+      assert_nil(second_request({ reasoning = "because" }).reasoning_content)
+      assert_nil(second_request({ reasoning_content = "because" }, { send_reasoning = false }).reasoning_content)
+      assert_eq(config.defaults.providers.openai.send_reasoning, false)
+    end)
+
+    it("does not swallow an error thrown by the caller's own callback", function()
+      mock({ { { content = "hi" } } })
+      local session = loop.create_session({ cwd = tmp_dir, tools = tools({}) })
+      local ok, err = pcall(session.send, "go", {
+        on_done = function()
+          error("caller callback boom")
+        end,
+      })
+      assert_eq(ok, false)
+      assert_match(tostring(err), "caller callback boom")
+      assert_eq(session.status(), "idle")
+    end)
+  end)
+
   it("sends the same x-opencode-session across tool turns and follow-ups, and rotates after reset()", function()
     write_disk("note.txt", { "hello from file" })
 
@@ -498,7 +684,7 @@ describe("loom.agent.loop", function()
       local captured_bodies = {}
       http._transport = function(_cmd, sys_opts, on_exit)
         turn = turn + 1
-        table.insert(captured_bodies, vim.json.decode(sys_opts.stdin))
+        table.insert(captured_bodies, vim.json.decode(parse_curl_stdin(sys_opts.stdin).body))
         sys_opts.stdout(nil, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
 
         if turn == 1 then
@@ -676,7 +862,7 @@ describe("loom.agent.loop", function()
       local captured_bodies = {}
       http._transport = function(_cmd, sys_opts, on_exit)
         turn = turn + 1
-        table.insert(captured_bodies, vim.json.decode(sys_opts.stdin))
+        table.insert(captured_bodies, vim.json.decode(parse_curl_stdin(sys_opts.stdin).body))
         sys_opts.stdout(nil, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
         if turn == 1 then
           sys_opts.stdout(

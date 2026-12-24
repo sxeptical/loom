@@ -288,6 +288,26 @@ function M.create_session(opts)
     return full
   end
 
+  --- Give every unanswered tool call of the last assistant message a result.
+  --- Providers reject the whole conversation when a tool call has no matching result.
+  local function answer_pending_tool_calls(text)
+    local answered = 0
+    for i = #messages, 1, -1 do
+      local msg = messages[i]
+      if msg.role == "tool" then
+        answered = answered + 1
+      elseif msg.role == "assistant" and type(msg.tool_calls) == "table" then
+        for j = answered + 1, #msg.tool_calls do
+          local tc = msg.tool_calls[j]
+          messages[#messages + 1] = { role = "tool", tool_call_id = tc.id, name = tc.name, content = text }
+        end
+        return
+      else
+        return
+      end
+    end
+  end
+
   local function finish_idle(id, fn, ...)
     if not is_active(id) then
       return
@@ -453,7 +473,7 @@ function M.create_session(opts)
       step()
     end
 
-    local handle = providers.stream(req, {
+    local stream_callbacks = {
       on_token = function(delta)
         run_on_main(function()
           if not is_active(id) then
@@ -478,7 +498,7 @@ function M.create_session(opts)
 
       on_done = function(res)
         run_on_main(function()
-          if not is_active(id) then
+          if stream_settled or not is_active(id) then
             return
           end
           stream_settled = true
@@ -490,12 +510,20 @@ function M.create_session(opts)
           messages[#messages + 1] = {
             role = "assistant",
             content = res.content or "",
+            reasoning_content = res.reasoning_content,
+            origin = res.origin,
             tool_calls = (#tool_calls > 0) and tool_calls or nil,
           }
 
           if #tool_calls > 0 and turn < max_turns then
             execute_tool_calls(tool_calls)
           else
+            if #tool_calls > 0 then
+              answer_pending_tool_calls(
+                string.format("Not executed: the limit of %d turns per message was reached.", max_turns)
+              )
+              res.turn_limit = max_turns
+            end
             finish_idle(id, callbacks.on_done, res)
           end
         end)
@@ -503,14 +531,25 @@ function M.create_session(opts)
 
       on_error = function(err)
         run_on_main(function()
-          if not is_active(id) then
+          -- curl can still report a dropped connection after the reply was complete.
+          if stream_settled or not is_active(id) then
             return
           end
           stream_settled = true
           finish_idle(id, callbacks.on_error, err)
         end)
       end,
-    })
+    }
+
+    -- A malformed provider setting can make this throw, which must not leave the run hanging.
+    local ok, handle = pcall(providers.stream, req, stream_callbacks)
+    if not ok then
+      if stream_settled then
+        error(handle, 0)
+      end
+      stream_callbacks.on_error({ message = tostring(handle) })
+      return
+    end
 
     if not stream_settled then
       if is_active(id) then
@@ -587,6 +626,9 @@ function M.create_session(opts)
 
     cancel_handle(handle)
     cancel_handle(tool_handle)
+    if was_active then
+      answer_pending_tool_calls("Stopped by the user. This call may have run partially or not at all.")
+    end
 
     if was_active and type(cb) == "table" and type(cb.on_cancel) == "function" then
       cb.on_cancel()

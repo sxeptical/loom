@@ -268,7 +268,7 @@ describe("loom.ghost", function()
       flush_scheduled()
 
       -- Verify FIM request used completion_model and fast defaults
-      local body = vim.json.decode(captured_stdin)
+      local body = vim.json.decode(parse_curl_stdin(captured_stdin).body)
       assert_eq(body.model, "deepseek-v4.1-flash-fast")
       assert_eq(body.max_tokens, 128)
       assert_eq(body.temperature, 0)

@@ -727,6 +727,37 @@ describe("loom.providers", function()
       assert_eq(done_res.content, "ok")
     end)
 
+    it("stops the request at the first result and reports nothing after it", function()
+      config.setup({
+        state_file = false,
+        provider = "p",
+        providers = { p = { adapter = "openai", base_url = "http://localhost:1/v1", model = "m" } },
+      })
+      local cancelled, events = 0, {}
+      http._transport = {
+        stream_request = function(opts)
+          opts.on_sse({ data = "[DONE]" }) -- before the handle is returned
+          opts.on_error({ status = 200, message = "transfer closed" })
+          return {
+            cancel = function()
+              cancelled = cancelled + 1
+            end,
+          }
+        end,
+      }
+      providers.stream({ messages = { { role = "user", content = "x" } } }, {
+        on_done = function()
+          events[#events + 1] = "done"
+        end,
+        on_error = function()
+          events[#events + 1] = "error"
+        end,
+      })
+      http._transport = nil
+      assert_eq(events, { "done" })
+      assert_eq(cancelled, 1)
+    end)
+
     it("stream selects completion_model for completion role and integrates end-to-end with http._transport spawn", function()
       vim.env.OPENCODE_API_KEY = "test-opencode-key"
       local captured_stdin = nil
@@ -764,7 +795,7 @@ describe("loom.providers", function()
       flush_scheduled()
 
       assert_nil(err_res)
-      local req_body = vim.json.decode(captured_stdin)
+      local req_body = vim.json.decode(parse_curl_stdin(captured_stdin).body)
       assert_eq(req_body.model, "deepseek-v4.1-flash-fast")
       assert_eq(tokens, { "return ", "42" })
       assert_eq(done_res.content, "return 42")
@@ -1165,6 +1196,72 @@ describe("loom.providers", function()
           assert_falsy(tostring(k):lower():match("^x%-opencode%-"), "unexpected opencode header on request " .. i .. ": " .. tostring(k))
         end
       end
+    end)
+
+    it("reports errors through on_error and returns a safe handle when http.stream_request throws (e.g. bad timeout_ms)", function()
+      config.setup({
+        state_file = false,
+        provider = "local_bad_timeout",
+        timeout_ms = "60s",
+        providers = {
+          local_bad_timeout = {
+            adapter = "openai",
+            base_url = "http://127.0.0.1:11434/v1",
+            model = "qwen2.5-coder",
+          },
+        },
+      })
+
+      local err_seen = nil
+      local handle = providers.stream({
+        messages = { { role = "user", content = "hi" } },
+      }, {
+        on_error = function(err)
+          err_seen = err
+        end,
+      })
+
+      assert_truthy(err_seen)
+      assert_truthy(type(err_seen.message) == "string" and err_seen.message ~= "")
+      assert_truthy(type(handle) == "table" and type(handle.cancel) == "function")
+      assert_eq(handle.is_cancelled(), false)
+      handle.cancel()
+    end)
+
+    it("reports errors through on_error and returns a safe handle when adapter.build_request throws", function()
+      config.setup({
+        state_file = false,
+        provider = "local_boom",
+        providers = {
+          local_boom = {
+            adapter = "openai",
+            base_url = "http://127.0.0.1:11434/v1",
+            model = "qwen2.5-coder",
+          },
+        },
+      })
+
+      local orig_build = openai.build_request
+      openai.build_request = function()
+        error("malformed adapter request")
+      end
+
+      local err_seen = nil
+      local ok, handle = pcall(providers.stream, {
+        messages = { { role = "user", content = "hi" } },
+      }, {
+        on_error = function(err)
+          err_seen = err
+        end,
+      })
+      openai.build_request = orig_build
+
+      assert_eq(ok, true)
+      assert_truthy(err_seen)
+      assert_match(err_seen.message, "malformed adapter request")
+      assert_truthy(type(handle) == "table" and type(handle.cancel) == "function")
+      assert_eq(handle.is_cancelled(), false)
+      handle.cancel()
     end)
   end)
 end)

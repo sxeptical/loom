@@ -2,6 +2,8 @@ local config = require("loom.config")
 
 local M = {}
 
+local uv = vim.uv or vim.loop
+
 --- Optional transport override for offline testing.
 --- May be:
 --- - `nil` (default): uses `vim.system` with `curl`.
@@ -12,6 +14,7 @@ local M = {}
 M._transport = nil
 
 local UTF8_BOM = "\239\187\191"
+local CURL_TIMEOUT_EXIT = 28
 
 --- Create an incremental Server-Sent Events (SSE) parser.
 --- Handles arbitrary chunk boundaries (including `\r\n` split across chunks),
@@ -274,14 +277,77 @@ local function get_spawn_fn()
   return vim.system
 end
 
+-- curl limits the length of a config line: 10 MiB in current versions, much less in older ones.
+local MAX_CONFIG_BODY_BYTES = 64 * 1024
+
+-- Requests in progress. curl outlives Neovim, so they have to be cancelled before it exits.
+local active = {}
+
+vim.api.nvim_create_autocmd("VimLeavePre", {
+  group = vim.api.nvim_create_augroup("LoomHttp", { clear = true }),
+  callback = function()
+    for handle in pairs(active) do
+      handle.cancel()
+    end
+  end,
+})
+
+--- Write a large request body to a private (0600) temporary file.
+---@return string|nil path
+---@return string|nil err
+local function write_body_file(body)
+  -- Neovim removes its own temp directory on exit, but it can't be looked up in a fast event.
+  local dir = vim.in_fast_event() and uv.os_tmpdir() or vim.fs.dirname(vim.fn.tempname())
+  local fd, path = uv.fs_mkstemp(dir .. "/loom-XXXXXX")
+  if not fd then
+    return nil, tostring(path)
+  end
+  local offset = 0
+  while offset < #body do
+    local written, err = uv.fs_write(fd, body:sub(offset + 1), offset)
+    if not written then
+      uv.fs_close(fd)
+      uv.fs_unlink(path)
+      return nil, tostring(err)
+    end
+    offset = offset + written
+  end
+  uv.fs_close(fd)
+  return path, nil
+end
+
+--- Quote a value for a curl config file (`curl -K`).
+local CURL_CONFIG_ESCAPES = {
+  ["\\"] = "\\\\",
+  ['"'] = '\\"',
+  ["\n"] = "\\n",
+  ["\r"] = "\\r",
+  ["\t"] = "\\t",
+  ["\v"] = "\\v",
+}
+
+local function curl_config_line(option, value)
+  return string.format('%s = "%s"\n', option, (value:gsub('[\\"\n\r\t\v]', CURL_CONFIG_ESCAPES)))
+end
+
+local function resolve_timeout_ms(opts)
+  local cfg = config.get()
+  return math.max(1000, math.ceil(opts.timeout_ms or (cfg and cfg.timeout_ms) or 60000))
+end
+
+--- Build the curl argv plus the config text to feed on stdin.
+--- Headers and body travel via `-K -` rather than argv, because argv is visible
+--- to every local process (`ps`) and headers carry the API key.
+---@return string[]|nil cmd
+---@return string|nil stdin
+---@return string|nil err
+---@return fun()|nil cleanup call once the request is over
 local function build_curl_request(opts, streaming)
   if type(opts) ~= "table" or type(opts.url) ~= "string" or opts.url == "" then
     return nil, nil, "loom.http: opts.url must be a non-empty string"
   end
 
-  local cfg = config.get()
-  local timeout_ms = opts.timeout_ms or (cfg and cfg.timeout_ms) or 60000
-  local max_time = tostring(math.max(1, math.ceil(timeout_ms / 1000)))
+  local timeout_s = tostring(math.ceil(resolve_timeout_ms(opts) / 1000))
   local method = opts.method or (streaming and "POST" or (opts.body ~= nil and "POST" or "GET"))
 
   local body_str = nil
@@ -303,9 +369,19 @@ local function build_curl_request(opts, streaming)
     cmd[#cmd + 1] = "-N"
     cmd[#cmd + 1] = "--no-buffer"
   end
-  cmd[#cmd + 1] = "-i"
-  cmd[#cmd + 1] = "--max-time"
-  cmd[#cmd + 1] = max_time
+  if streaming then
+    -- Unlike `-i`, this passes the headers on at once instead of with the first body byte.
+    vim.list_extend(cmd, { "-D", "-" })
+    -- A healthy stream may run for minutes, so stream_request() limits silence instead. The
+    -- explicit 0 overrides a max-time from the user's .curlrc.
+    vim.list_extend(cmd, { "--connect-timeout", timeout_s, "--max-time", "0" })
+  else
+    vim.list_extend(cmd, { "-i", "--max-time", timeout_s })
+  end
+  -- Suppress proxy CONNECT response headers (which may say "200 OK" instead of
+  -- "Connection established") so they are not parsed as the origin response.
+  -- Requires curl >= 7.54.0.
+  cmd[#cmd + 1] = "--suppress-connect-headers"
   cmd[#cmd + 1] = "-X"
   cmd[#cmd + 1] = method
 
@@ -336,19 +412,40 @@ local function build_curl_request(opts, streaming)
 
   local sorted_lowers = vim.tbl_keys(headers_by_lower)
   table.sort(sorted_lowers)
+  local stdin_parts = {}
   for _, lk in ipairs(sorted_lowers) do
-    cmd[#cmd + 1] = "-H"
-    cmd[#cmd + 1] = header_names_by_lower[lk] .. ": " .. headers_by_lower[lk]
+    local header = header_names_by_lower[lk] .. ": " .. headers_by_lower[lk]
+    if header:find("\0", 1, true) then
+      return nil, nil, "loom.http: header " .. lk .. " contains a NUL byte"
+    end
+    stdin_parts[#stdin_parts + 1] = curl_config_line("header", header)
+  end
+  local function cleanup() end
+  if body_str ~= nil then
+    if #body_str > MAX_CONFIG_BODY_BYTES or body_str:find("\0", 1, true) then
+      local path, write_err = write_body_file(body_str)
+      if not path then
+        return nil, nil, "loom.http: failed to write the request body: " .. write_err
+      end
+      cleanup = function()
+        uv.fs_unlink(path)
+      end
+      stdin_parts[#stdin_parts + 1] = curl_config_line("data-binary", "@" .. path)
+    else
+      stdin_parts[#stdin_parts + 1] = curl_config_line("data-raw", body_str)
+    end
   end
 
-  if body_str ~= nil then
-    cmd[#cmd + 1] = "-d"
-    cmd[#cmd + 1] = "@-"
+  local stdin = nil
+  if #stdin_parts > 0 then
+    stdin = table.concat(stdin_parts)
+    cmd[#cmd + 1] = "-K"
+    cmd[#cmd + 1] = "-"
   end
 
   cmd[#cmd + 1] = opts.url
 
-  return cmd, body_str, nil
+  return cmd, stdin, nil, cleanup
 end
 
 local function make_scheduler(is_cancelled_fn)
@@ -378,6 +475,7 @@ function M.stream_request(opts)
   local cancelled = false
   local finished = false
   local proc = nil
+  local release = function() end
 
   local function is_cancelled()
     return cancelled
@@ -388,6 +486,7 @@ function M.stream_request(opts)
       return
     end
     cancelled = true
+    release()
     if proc and type(proc.kill) == "function" then
       pcall(proc.kill, proc, 15)
     end
@@ -400,7 +499,7 @@ function M.stream_request(opts)
 
   local schedule_call = make_scheduler(is_cancelled)
 
-  local cmd, body_str, build_err = build_curl_request(opts, true)
+  local cmd, stdin, build_err, cleanup = build_curl_request(opts, true)
   if build_err then
     schedule_call(opts and opts.on_error, { status = 0, message = build_err })
     return handle
@@ -411,6 +510,8 @@ function M.stream_request(opts)
     schedule_call(opts.on_sse, ev)
   end)
 
+  local timeout_ms = resolve_timeout_ms(opts)
+  local restart_idle_timer
   local mode = "headers" -- "headers" | "sse" | "error"
   local error_body_chunks = {}
   local stderr_chunks = {}
@@ -427,12 +528,13 @@ function M.stream_request(opts)
   end
 
   local sys_opts = {
-    stdin = body_str,
+    stdin = stdin,
     text = false,
     stdout = function(err, data)
       if cancelled or err or not data then
         return
       end
+      restart_idle_timer()
       if mode == "headers" then
         local done, body_chunk = header_parser.feed(data)
         if done then
@@ -456,14 +558,40 @@ function M.stream_request(opts)
     end,
   }
 
+  local idle_timer = uv.new_timer()
+  local timed_out = false
+  active[handle] = true
+  release = function()
+    active[handle] = nil
+    if not idle_timer:is_closing() then
+      idle_timer:close()
+    end
+    cleanup()
+  end
+  restart_idle_timer = function()
+    if idle_timer:is_closing() then
+      return
+    end
+    idle_timer:start(timeout_ms, 0, function()
+      timed_out = true
+      if proc and type(proc.kill) == "function" then
+        pcall(proc.kill, proc, 15)
+      end
+    end)
+  end
+
   local on_exit = function(res)
+    release()
     if cancelled or finished then
       return
     end
     finished = true
 
-    local exit_code = res and res.code or 0
+    local exit_code = timed_out and CURL_TIMEOUT_EXIT or res and res.code or 0
     local stderr_msg = trim(table.concat(stderr_chunks))
+    if exit_code == CURL_TIMEOUT_EXIT then
+      stderr_msg = trim("timed out waiting for data (see timeout_ms). " .. stderr_msg)
+    end
 
     if mode == "headers" then
       header_parser.finalize()
@@ -523,8 +651,10 @@ function M.stream_request(opts)
   end
 
   local spawn = get_spawn_fn()
+  restart_idle_timer()
   local ok, spawned = pcall(spawn, cmd, sys_opts, on_exit)
   if not ok then
+    release()
     schedule_call(opts.on_error, {
       status = 0,
       message = "loom.http: failed to spawn curl: " .. tostring(spawned),
@@ -552,6 +682,7 @@ function M.request_json(opts)
   local cancelled = false
   local finished = false
   local proc = nil
+  local release = function() end
 
   local function is_cancelled()
     return cancelled
@@ -562,6 +693,7 @@ function M.request_json(opts)
       return
     end
     cancelled = true
+    release()
     if proc and type(proc.kill) == "function" then
       pcall(proc.kill, proc, 15)
     end
@@ -574,18 +706,23 @@ function M.request_json(opts)
 
   local schedule_call = make_scheduler(is_cancelled)
 
-  local cmd, body_str, build_err = build_curl_request(opts, false)
+  local cmd, stdin, build_err, cleanup = build_curl_request(opts, false)
   if build_err then
     schedule_call(opts and opts.on_error, { status = 0, message = build_err })
     return handle
   end
 
+  active[handle] = true
+  release = function()
+    active[handle] = nil
+    cleanup()
+  end
   local header_parser = create_header_parser()
   local body_chunks = {}
   local stderr_chunks = {}
 
   local sys_opts = {
-    stdin = body_str,
+    stdin = stdin,
     text = false,
     stdout = function(err, data)
       if cancelled or err or not data then
@@ -609,6 +746,7 @@ function M.request_json(opts)
   }
 
   local on_exit = function(res)
+    release()
     if cancelled or finished then
       return
     end
@@ -687,6 +825,7 @@ function M.request_json(opts)
   local spawn = get_spawn_fn()
   local ok, spawned = pcall(spawn, cmd, sys_opts, on_exit)
   if not ok then
+    release()
     schedule_call(opts.on_error, {
       status = 0,
       message = "loom.http: failed to spawn curl: " .. tostring(spawned),

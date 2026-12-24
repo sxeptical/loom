@@ -334,6 +334,453 @@ local function render_diff_extmarks(bufnr, start_0, original_lines, new_lines)
   end
 end
 
+local function is_inserting()
+  return vim.api.nvim_get_mode().mode:match("^[iR]") ~= nil
+end
+
+--- Record that the session owns rows `[first, last)`, together with the lines around them, which
+--- help to recognise the place again after a rewrite.
+---@param adopted boolean|nil the rows were not written by us but taken over from an undo or redo
+local function set_region(bufnr, session, first, last, adopted)
+  local function line(row)
+    return row >= 0 and vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1] or nil
+  end
+  local previous = session._region
+  session._region = {
+    first = first,
+    last = last,
+    above = line(first - 1),
+    below = line(last),
+    first_line = last > first and line(first) or nil,
+    last_line = last > first and line(last - 1) or nil,
+    -- The first line as it was before the text being typed in insert mode.
+    insert_line = is_inserting() and previous and previous.insert_line or line(first),
+    adopted = adopted,
+  }
+end
+
+--- Find `block` at the start or end of `lines`.
+---@return integer|nil offset 0-based
+local function find_at_edge(lines, block)
+  if #block == 0 or #block > #lines then
+    return nil
+  end
+  if vim.deep_equal(vim.list_slice(lines, 1, #block), block) then
+    return 0
+  end
+  if vim.deep_equal(vim.list_slice(lines, #lines - #block + 1), block) then
+    return #lines - #block
+  end
+  return nil
+end
+
+--- Find where `block` went after a rewrite. Common lines such as `end` occur many times, so both
+--- neighbouring lines have to confirm the match, or one of them plus the expected row.
+---@return integer|nil row nil when there is no single convincing match
+local function search_block(lines, block, region, expected_row, lo, hi)
+  local best, best_score, tied = nil, 0, false
+  for row = math.max(0, lo), math.min(#lines, hi) - #block do
+    local matches = true
+    for i = 1, #block do
+      if lines[row + i] ~= block[i] then
+        matches = false
+        break
+      end
+    end
+    if matches then
+      local score = (lines[row] == region.above and 2 or 0)
+        + (lines[row + #block + 1] == region.below and 2 or 0)
+        + (row == expected_row and 1 or 0)
+      if score > best_score then
+        best, best_score, tied = row, score, false
+      elseif score == best_score then
+        tied = true
+      end
+    end
+  end
+  if tied or best_score < (#block == 0 and 4 or 3) then
+    return nil
+  end
+  return best
+end
+
+---@return integer|nil first
+---@return integer|nil last
+local function search_region(bufnr, session, expected_row, lo, hi)
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  for _, block in ipairs({ session.current_lines, session.original_lines }) do
+    local row = search_block(lines, block, session._region, expected_row, lo, hi)
+    if row then
+      return row, row + #block
+    end
+  end
+  return nil
+end
+
+local function squash(line)
+  return line and (line:gsub("%s+", ""))
+end
+
+--- Were the `added` lines a rewrite of the old rows `[old_first, old_last)`? Two undos in a row
+--- look the same, but then the inserted lines can be the user's.
+local function is_filter_output(bufnr, session, region, old_first, old_last, added)
+  if old_first < region.first or old_last > region.last then
+    return true -- covers text around the region too, so its lines are searched for anyway
+  end
+  local removed = old_last - old_first
+  local result = vim.api.nvim_buf_get_lines(bufnr, region.first, region.last + added - removed, false)
+  for _, block in ipairs({ session.current_lines, session.original_lines }) do
+    if #block > 0 and vim.deep_equal(vim.tbl_map(squash, result), vim.tbl_map(squash, block)) then
+      return true
+    end
+  end
+  return false
+end
+
+--- After a rewrite that kept the number of lines: are our lines still in the same rows (perhaps
+--- reformatted), or were they moved elsewhere, as `:sort` does?
+local function region_stayed(bufnr, session, first, new_last)
+  local region = session._region
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  if region.first == region.last then
+    return squash(lines[region.first]) == squash(region.above) or squash(lines[region.last + 1]) == squash(region.below)
+  end
+
+  local here, elsewhere = {}, {}
+  for i, line in ipairs(lines) do
+    if i > region.first and i <= region.last then
+      here[squash(line)] = true
+    elseif i > first and i <= new_last then
+      elsewhere[line] = true
+    end
+  end
+  ---@return "here"|"moved"|"gone"
+  local function whereabouts(block)
+    local result = "gone"
+    for _, line in ipairs(block) do
+      local squashed = squash(line)
+      if squashed ~= "" then
+        if here[squashed] then
+          result = "here"
+        elseif elsewhere[line] then
+          return "moved"
+        end
+      end
+    end
+    return result
+  end
+  local current, original = whereabouts(session.current_lines), whereabouts(session.original_lines)
+  return current == "here" or original == "here" or (current == "gone" and original == "gone")
+end
+
+--- Identifies a version of the proposal. Streaming produces one per token, so don't keep the text.
+local function version_key(lines)
+  -- Text with NUL bytes would reach Vimscript as a Blob, which older versions of sha256() reject.
+  local text = table.concat(lines, "\n"):gsub("%z", "\1")
+  return #lines .. ":" .. vim.fn.sha256(text)
+end
+
+--- Did an undo or redo bring rows `[start_0, end_0)` back to a text this session knows? One undo
+--- steps back through every streamed version. Pressing <CR> can produce the same text, but only in
+--- insert mode, where the new rows are the user's.
+local function is_restored_version(bufnr, session, start_0, end_0)
+  if is_inserting() then
+    return false
+  end
+  local lines = vim.api.nvim_buf_get_lines(bufnr, start_0, end_0, false)
+  return session._versions[version_key(lines)] == true
+end
+
+--- Is `line` our first line, pushed down by <CR>? The user may have typed text before it first.
+local function is_first_line(region, line)
+  if line == region.first_line then
+    return true
+  end
+  return is_inserting() and region.insert_line ~= nil and vim.trim(line) == vim.trim(region.insert_line)
+end
+
+--- Keep `session._region` in step with a buffer change that replaced rows `[first, last)` with
+--- `[first, new_last)`. Runs inside `on_lines`, so it must not change the buffer.
+local function track_change(bufnr, session, first, last, new_last)
+  -- Neovim shows an emptied buffer as one blank line, which belongs to nobody.
+  local was_emptied = session._emptied
+  session._emptied = session._line_count + new_last - last <= 0
+  session._line_count = vim.api.nvim_buf_line_count(bufnr)
+  if #session.current_lines == 0 and first == 0 and last > 1 and new_last == 1 and session._line_count == 1 then
+    -- Redoing a proposal that emptied the buffer reports the blank line as if it were text.
+    session._emptied = vim.api.nvim_buf_get_lines(bufnr, 0, 1, false)[1] == ""
+    new_last = session._emptied and 0 or 1
+  end
+  local previous = session._previous_change
+  session._previous_change = nil
+  if session._writing then
+    return
+  end
+  if was_emptied and first == 0 and last == 1 then
+    last = 0
+  end
+
+  -- Some commands replace text in two steps. Judge both together, from the region before the first.
+  if previous and new_last == first and first < last then
+    if first == previous.new_last - 1 and last == previous.new_last and first == session._line_count then
+      -- An LSP edit at the end of the buffer first adds one blank line too many.
+      session._region = previous.region
+      first, last, new_last = previous.first, previous.last, first
+    elseif previous.is_recent and previous.first == previous.last then
+      local added = previous.new_last - previous.first
+      if last == previous.first and is_filter_output(bufnr, session, previous.region, first, previous.first, added) then
+        -- A filter (`:%!fmt`, `gg=G` with 'equalprg') adds its output below the old text, then
+        -- deletes the old text.
+        session._region = previous.region
+        new_last = first + added
+      elseif first == previous.new_last then
+        -- Undoing a filter inserts the old text above, then deletes the rows directly below it.
+        local p0, rows, reg = previous.first, last - first, previous.region
+        if
+          not reg.lost
+          and p0 < reg.last
+          and p0 + rows > reg.first
+          and is_filter_output(bufnr, session, reg, p0, p0 + rows, added)
+        then
+          session._region = reg
+          first, last, new_last = p0, p0 + rows, p0 + added
+        end
+      end
+    end
+  end
+  local change = { first = first, last = last, new_last = new_last, region = session._region, is_recent = true }
+  session._previous_change = change
+  if first == last then
+    vim.schedule(function()
+      change.is_recent = false
+    end)
+  end
+
+  local region = session._region
+  local start_0, end_0, delta = region.first, region.last, new_last - last
+  if region.lost then
+    if last <= region.lo and first < region.lo then
+      region.first = region.first + delta
+      region.lo, region.hi = region.lo + delta, region.hi + delta
+    elseif first < region.hi or (first == region.hi and first == last) then
+      region.lo, region.hi = math.min(region.lo, first), math.max(region.hi, last) + delta
+    end
+    return
+  end
+
+  if first == last and first == start_0 and start_0 == end_0 then
+    -- Text appeared where our region is empty: an undo or redo, or something the user typed.
+    local added = vim.api.nvim_buf_get_lines(bufnr, first, new_last, false)
+    if vim.deep_equal(added, session.original_lines) or vim.deep_equal(added, session.current_lines) then
+      set_region(bufnr, session, first, new_last, not vim.deep_equal(added, session.current_lines))
+      return
+    end
+  end
+
+  if last <= start_0 then
+    start_0, end_0 = start_0 + delta, end_0 + delta
+  elseif first >= end_0 then
+    -- Below the region: only the neighbouring line may have changed.
+  elseif
+    delta > 0
+    and first == end_0 - 1
+    and last == end_0
+    and region.last_line
+    and vim.api.nvim_buf_get_lines(bufnr, first, first + 1, false)[1] == region.last_line
+    and not is_restored_version(bufnr, session, start_0, end_0 + delta)
+  then
+    -- <CR> at the end of our last line: the new rows are the user's.
+  elseif
+    delta > 0
+    and first == start_0
+    and last == start_0 + 1
+    and region.first_line
+    and is_first_line(region, vim.api.nvim_buf_get_lines(bufnr, new_last - 1, new_last, false)[1])
+    and not is_restored_version(bufnr, session, start_0, end_0 + delta)
+  then
+    -- <CR> at the start of our first line: the new rows are the user's.
+    start_0, end_0 = start_0 + delta, end_0 + delta
+  elseif first >= start_0 and last <= end_0 then
+    end_0 = end_0 + delta
+  elseif
+    first < start_0
+    and last == start_0 + 1
+    and new_last > first
+    and vim.api.nvim_buf_get_lines(bufnr, new_last - 1, new_last, false)[1] == region.first_line
+  then
+    -- LSP edits that end at the start of our first line also report that line as changed.
+    start_0, end_0 = start_0 + delta, end_0 + delta
+  elseif new_last == first and (first > start_0 or last < end_0) then
+    -- The user deleted lines across one edge of the region.
+    if first < start_0 then
+      start_0, end_0 = first, first + end_0 - last
+    else
+      end_0 = first
+    end
+  elseif delta ~= 0 or not region_stayed(bufnr, session, first, new_last) then
+    local expected_row = start_0
+    if first < start_0 and last <= end_0 then
+      expected_row = end_0 + delta - #session.current_lines
+    end
+    local lo, hi = math.min(first, region.first), math.max(new_last, region.last + delta)
+    start_0, end_0 = search_region(bufnr, session, expected_row, lo, hi)
+    if not start_0 then
+      session._region = vim.tbl_extend("force", region, { lost = true, lo = lo, hi = hi })
+      return
+    end
+  end
+  set_region(bufnr, session, start_0, end_0, region.adopted and end_0 > start_0)
+end
+
+--- Narrow the tracked rows down to the text a write should replace.
+---@return integer|nil start_0 nil when the region can no longer be told apart from other text
+---@return integer|nil end_0
+local function locate_region(bufnr, session)
+  local region = session._region
+  if region.lost then
+    -- An undo may have brought the lines back.
+    return search_region(bufnr, session, region.first, region.lo, region.hi)
+  end
+  local start_0, end_0 = region.first, region.last
+  local lines = vim.api.nvim_buf_get_lines(bufnr, start_0, end_0, false)
+  if vim.deep_equal(lines, session.original_lines) then
+    return start_0, end_0
+  end
+  -- Lines typed with <CR> at the edge of the proposal are the user's, not ours.
+  for _, block in ipairs({ session.current_lines, session.original_lines }) do
+    local offset = find_at_edge(lines, block)
+    if offset then
+      return start_0 + offset, start_0 + offset + #block
+    end
+  end
+  if region.adopted then
+    -- It only looked like an undo; the user has been typing here.
+    return start_0, start_0
+  end
+  return start_0, end_0
+end
+
+--- Refresh the session's line fields from where its region is now.
+---@return integer|nil start_0 nil when the region is lost; the caller must then leave the text alone
+---@return integer|nil end_0
+local function sync_region(bufnr, session)
+  local start_0, end_0 = locate_region(bufnr, session)
+  if not start_0 then
+    return nil
+  end
+  set_region(bufnr, session, start_0, end_0, session._region.adopted and end_0 > start_0)
+  session.end_line = session.end_line + (start_0 + 1 - session.start_line)
+  session.start_line = start_0 + 1
+  session.current_end_line = end_0
+  return start_0, end_0
+end
+
+--- Replace the session's rows `[start_0, end_0)` with `lines`.
+local function write_region(bufnr, session, start_0, end_0, lines)
+  if session._emptied then
+    end_0 = math.max(end_0, 1) -- replace the placeholder line too
+  end
+  local tick = vim.api.nvim_buf_get_changedtick(bufnr)
+  session._versions[version_key(lines)] = true
+  session._region.insert_line = nil
+  session._writing = true
+  local ok, err = pcall(vim.api.nvim_buf_set_lines, bufnr, start_0, end_0, false, lines)
+  session._writing = false
+  if ok then
+    set_region(bufnr, session, start_0, start_0 + #lines)
+  elseif
+    vim.api.nvim_buf_get_changedtick(bufnr) ~= tick
+    and vim.deep_equal(vim.api.nvim_buf_get_lines(bufnr, start_0, start_0 + #lines, false), lines)
+    and lines ~= session.original_lines
+  then
+    -- Another plugin's on_lines callback may throw after the lines are already in the buffer.
+    set_region(bufnr, session, start_0, start_0 + #lines)
+    session.current_lines = vim.deepcopy(lines)
+    session.first_write = false
+    session._last_tick = vim.api.nvim_buf_get_changedtick(bufnr)
+  end
+  return ok, err
+end
+
+local function warn_region_lost(bufnr)
+  local name = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(bufnr), ":~:.")
+  vim.notify(
+    string.format(
+      "loom: %s was rewritten during the review, so the proposed lines can't be located. The text was left as it is; undo to go back.",
+      name ~= "" and name or "the buffer"
+    ),
+    vim.log.levels.WARN
+  )
+end
+
+--- Remember whether anything but this session changed the buffer since its last write.
+local function note_outside_edits(bufnr, session)
+  if vim.api.nvim_buf_get_changedtick(bufnr) ~= session._last_tick then
+    session.outside_edits = true
+  end
+end
+
+--- Run the session callback, then the `on_resolved` listeners (even if the callback failed).
+local function notify_resolved(session, accepted, callback)
+  local ok, err = true, nil
+  if type(callback) == "function" then
+    ok, err = pcall(callback, session)
+  end
+  local listeners = session._listeners
+  session._listeners = {}
+  for _, fn in ipairs(listeners) do
+    pcall(fn, accepted, session)
+  end
+  if not ok then
+    error(err, 0)
+  end
+end
+
+--- End a session whose buffer text went away (wiped, unloaded or reloaded) without touching text.
+local function drop_session(session)
+  local bufnr = session.bufnr
+  if sessions[bufnr] ~= session then
+    return
+  end
+  sessions[bufnr] = nil
+  cancel_stream(session)
+  clear_augroup(session)
+  if vim.api.nvim_buf_is_valid(bufnr) then
+    pcall(vim.api.nvim_buf_clear_namespace, bufnr, M.ns, 0, -1)
+    restore_review_keymaps(bufnr, session)
+  end
+  clear_status(bufnr)
+  clear_review_bar(bufnr)
+  notify_resolved(session, false)
+end
+
+local watched = {}
+
+--- Follow every change to the buffer, and end the active session when the buffer is reloaded or
+--- unloaded. (BufReadPost would also fire for a plain `:doautocmd`.)
+local function watch_buffer(bufnr)
+  if watched[bufnr] then
+    return
+  end
+  local function drop()
+    if sessions[bufnr] then
+      drop_session(sessions[bufnr])
+    end
+  end
+  watched[bufnr] = vim.api.nvim_buf_attach(bufnr, false, {
+    on_lines = function(_, _, _, first, last, new_last)
+      if sessions[bufnr] then
+        track_change(bufnr, sessions[bufnr], first, last, new_last)
+      end
+    end,
+    on_reload = drop,
+    on_detach = function()
+      watched[bufnr] = nil
+      drop()
+    end,
+  }) or nil
+end
+
 --- Start an inline diff review session on `bufnr`.
 --- If a session is already active on `bufnr`, it is rejected and cleaned up first.
 ---@param bufnr integer|nil
@@ -394,27 +841,36 @@ function M.start_session(bufnr, opts)
     on_reject = opts.on_reject,
     on_refine = opts.on_refine,
     prompt = opts.prompt,
-    _whole_buf_empty = false,
+    was_modified = vim.bo[bufnr].modified,
+    outside_edits = false,
+    _last_tick = vim.api.nvim_buf_get_changedtick(bufnr),
+    _listeners = {},
+    _line_count = line_count,
+    _emptied = false,
+    _versions = { [version_key(original_lines)] = true },
     _augroup = augroup,
   }
 
+  local start_0 = math.min(start_line - 1, line_count)
+  set_region(bufnr, session, start_0, math.max(start_0, math.min(end_line, line_count)))
   sessions[bufnr] = session
 
   vim.api.nvim_create_autocmd("BufWipeout", {
     group = augroup,
     buffer = bufnr,
-    once = true,
     callback = function()
-      local s = sessions[bufnr]
-      if s == session then
-        sessions[bufnr] = nil
-        cancel_stream(s)
-        clear_status(bufnr)
-        clear_review_bar(bufnr)
-        clear_augroup(s)
-      end
+      drop_session(session)
     end,
   })
+  vim.api.nvim_create_autocmd("InsertEnter", {
+    group = augroup,
+    buffer = bufnr,
+    callback = function()
+      local region = session._region
+      region.insert_line = vim.api.nvim_buf_get_lines(bufnr, region.first, region.first + 1, false)[1]
+    end,
+  })
+  watch_buffer(bufnr)
 
   return session
 end
@@ -433,16 +889,13 @@ function M.update_lines(bufnr, new_lines)
   clear_ghost(bufnr)
 
   local lines = normalize_lines(new_lines)
-  local before_count = vim.api.nvim_buf_line_count(bufnr)
-  local start_0 = math.max(0, math.min(session.start_line - 1, before_count))
-  local end_0
-  if session._whole_buf_empty then
-    end_0 = math.min(1, before_count)
-  else
-    end_0 = math.max(start_0, math.min(session.current_end_line, before_count))
+  local start_0, end_0 = sync_region(bufnr, session)
+  if not start_0 then
+    drop_session(session)
+    warn_region_lost(bufnr)
+    return false
   end
-
-  local deleted_whole_buf = (start_0 == 0 and end_0 >= before_count and #lines == 0)
+  note_outside_edits(bufnr, session)
 
   if not session.first_write then
     pcall(vim.api.nvim_buf_call, bufnr, function()
@@ -450,10 +903,13 @@ function M.update_lines(bufnr, new_lines)
     end)
   end
 
-  vim.api.nvim_buf_set_lines(bufnr, start_0, end_0, false, lines)
+  local written, write_err = write_region(bufnr, session, start_0, end_0, lines)
+  if not written then
+    error(write_err, 0)
+  end
 
   session.first_write = false
-  session._whole_buf_empty = deleted_whole_buf
+  session._last_tick = vim.api.nvim_buf_get_changedtick(bufnr)
   session.current_end_line = start_0 + #lines
   session.current_lines = vim.deepcopy(lines)
 
@@ -474,6 +930,7 @@ function M.finish_streaming(bufnr)
 
   ensure_highlights()
 
+  sync_region(bufnr, session)
   session.state = "review"
   session.stream_handle = nil
 
@@ -547,15 +1004,15 @@ function M.accept(bufnr)
   clear_augroup(session)
 
   if vim.api.nvim_buf_is_valid(bufnr) then
+    sync_region(bufnr, session)
+    note_outside_edits(bufnr, session)
     vim.api.nvim_buf_clear_namespace(bufnr, M.ns, 0, -1)
     restore_review_keymaps(bufnr, session)
   end
   clear_status(bufnr)
   clear_review_bar(bufnr)
 
-  if type(session.on_accept) == "function" then
-    session.on_accept(session)
-  end
+  notify_resolved(session, true, session.on_accept)
   return true
 end
 
@@ -574,16 +1031,17 @@ function M.reject(bufnr)
   clear_augroup(session)
 
   if vim.api.nvim_buf_is_valid(bufnr) then
-    if not session.first_write then
-      local line_count = vim.api.nvim_buf_line_count(bufnr)
-      local start_0 = math.max(0, math.min(session.start_line - 1, line_count))
-      local end_0
-      if session._whole_buf_empty then
-        end_0 = math.min(1, line_count)
-      else
-        end_0 = math.max(start_0, math.min(session.current_end_line, line_count))
+    local start_0, end_0 = sync_region(bufnr, session)
+    note_outside_edits(bufnr, session)
+    if not start_0 then
+      session.region_lost = true
+      warn_region_lost(bufnr)
+    elseif not session.first_write then
+      local restored = write_region(bufnr, session, start_0, end_0, session.original_lines)
+      if restored and not session.was_modified and not session.outside_edits then
+        -- The text matches the file on disk again.
+        vim.bo[bufnr].modified = false
       end
-      pcall(vim.api.nvim_buf_set_lines, bufnr, start_0, end_0, false, session.original_lines)
     end
     vim.api.nvim_buf_clear_namespace(bufnr, M.ns, 0, -1)
     restore_review_keymaps(bufnr, session)
@@ -591,9 +1049,7 @@ function M.reject(bufnr)
   clear_status(bufnr)
   clear_review_bar(bufnr)
 
-  if type(session.on_reject) == "function" then
-    session.on_reject(session)
-  end
+  notify_resolved(session, false, session.on_reject)
   return true
 end
 
@@ -602,7 +1058,31 @@ end
 ---@return table|nil
 function M.get_session(bufnr)
   bufnr = normalize_bufnr(bufnr)
-  return sessions[bufnr]
+  local session = sessions[bufnr]
+  if session and vim.api.nvim_buf_is_loaded(bufnr) then
+    sync_region(bufnr, session)
+  end
+  return session
+end
+
+--- Call `fn(accepted, session)` once the active session on `bufnr` is accepted, rejected or dropped.
+---@param bufnr integer|nil
+---@param fn fun(accepted: boolean, session: table)
+---@return fun()|nil unsubscribe nil when there is no active session
+function M.on_resolved(bufnr, fn)
+  local session = sessions[normalize_bufnr(bufnr)]
+  if not session then
+    return nil
+  end
+  table.insert(session._listeners, fn)
+  return function()
+    for i, listener in ipairs(session._listeners) do
+      if listener == fn then
+        table.remove(session._listeners, i)
+        return
+      end
+    end
+  end
 end
 
 --- Return true if `bufnr` (defaults to current buffer) has an active diff session.
